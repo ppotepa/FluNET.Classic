@@ -1,0 +1,9 @@
+{
+  "title": "FluNET.Classic repository pulse",
+  "runTests": true,
+  "checkOnline": true,
+  "targetChannel": "8.0",
+  "recommendedChannel": "10.0",
+  "failOnWarnings": false,
+  "largeFileBytes": 40000
+}

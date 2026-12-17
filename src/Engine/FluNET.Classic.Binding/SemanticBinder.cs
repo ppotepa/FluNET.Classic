@@ -17,6 +17,14 @@ public sealed class SemanticBinder
     private readonly Dictionary<string, BoundScriptCallable> _scriptCallables = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, FluRecordSchema> _recordSchemas = new(StringComparer.OrdinalIgnoreCase);
     private Type? _activeReturnType;
+    private FluRecordSchema? _activeReturnSchema;
+    private readonly HashSet<string> _recordNames = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<object, FluRecordSchema> _valueSchemas = new(ReferenceEqualityComparer.Instance);
+    private FluRecordSchema? _pipelineSchema;
+    private FluRecordSchema? _itemSchema;
+    private int _interpolationDepth;
+    private List<BindingDiagnostic> _pendingUndefined = [];
+    private bool _usedFailedResult;
 
     public SemanticBinder(LanguageSnapshot language, ValueResolverRegistry resolvers, ValueConversionRegistry conversions, PredicateRegistry predicates, IServiceProvider? services = null)
     {
@@ -32,7 +40,17 @@ public sealed class SemanticBinder
         _diagnostics.Clear();
         _scriptCallables.Clear();
         _recordSchemas.Clear();
+        _recordNames.Clear();
+        _valueSchemas.Clear();
+        _pipelineSchema = null;
+        _itemSchema = null;
+        _interpolationDepth = 0;
+        _pendingUndefined = [];
+        _usedFailedResult = false;
         _activeReturnType = null;
+        _activeReturnSchema = null;
+        foreach (RecordDefinitionNode record in script.Statements.OfType<RecordDefinitionNode>())
+            _recordNames.Add(record.Name);
         foreach (RecordDefinitionNode record in script.Statements.OfType<RecordDefinitionNode>())
             RegisterRecord(record);
         foreach (DefinitionNode definition in script.Statements.OfType<DefinitionNode>())
@@ -45,25 +63,73 @@ public sealed class SemanticBinder
             foreach ((string name, Type type) in initialVariables)
                 symbols.Define(name, type);
         BoundStatement[] statements = BindStatements(script.Statements.Where(x => x is not DefinitionNode and not RecordDefinitionNode), symbols);
-        return new(statements, _diagnostics.ToArray(), _scriptCallables);
+        BindingDiagnostic[] diagnostics = _diagnostics.GroupBy(x => (x.Code, x.Message, x.Span)).Select(x => x.First()).ToArray();
+        return new(statements, diagnostics, _scriptCallables);
     }
 
     private BoundStatement[] BindStatements(IEnumerable<StatementNode> source, SymbolScope symbols)
     {
         var bound = new List<BoundStatement>();
         Type? previousPipelineType = null;
+        FluRecordSchema? previousPipelineSchema = null;
         foreach (StatementNode statement in source)
         {
-            BoundStatement? item = BindStatement(statement, symbols, previousPipelineType);
+            BoundStatement? item = BindStatement(statement, symbols, previousPipelineType, previousPipelineSchema);
             if (item is null)
                 continue;
             bound.Add(item);
             previousPipelineType = item is BoundPipeline pipeline ? pipeline.ResultType : null;
+            previousPipelineSchema = item is BoundPipeline boundPipeline ? _valueSchemas.GetValueOrDefault(boundPipeline) : null;
         }
         return bound.ToArray();
     }
 
-    private BoundStatement? BindStatement(StatementNode statement, SymbolScope symbols, Type? previousPipelineType = null) => statement switch { PipelineNode pipeline => BindPipeline(pipeline, symbols), IfNode conditional => BindIf(conditional, symbols), ForEachNode loop => BindForEach(loop, symbols, previousPipelineType), TryNode @try => BindTry(@try, symbols), ReturnNode @return => BindReturn(@return, symbols), DefinitionNode or RecordDefinitionNode => null, _ => null };
+    /// <summary>
+    /// Binds one statement. Undefined variables noticed while binding are reported only when the statement
+    /// fails, ahead of its other errors, so the precise cause comes first and overload probing stays quiet.
+    /// The results of a statement that failed to bind are marked as failed in scope: a later simple statement
+    /// that fails only because it reads one of them reports nothing, so one mistake gives one error.
+    /// </summary>
+    private BoundStatement? BindStatement(StatementNode statement, SymbolScope symbols, Type? previousPipelineType = null, FluRecordSchema? previousPipelineSchema = null)
+    {
+        List<BindingDiagnostic> outerPending = _pendingUndefined;
+        bool outerUsedFailed = _usedFailedResult;
+        _pendingUndefined = [];
+        _usedFailedResult = false;
+        int diagnosticsBefore = _diagnostics.Count;
+        try
+        {
+            return statement switch
+            {
+                PipelineNode pipeline => BindPipeline(pipeline, symbols),
+                IfNode conditional => BindIf(conditional, symbols),
+                ForEachNode loop => BindForEach(loop, symbols, previousPipelineType, previousPipelineSchema),
+                TryNode @try => BindTry(@try, symbols),
+                ReturnNode @return => BindReturn(@return, symbols),
+                SetNode set => BindSet(set, symbols),
+                YieldNode yield => BindYield(yield, symbols),
+                DefinitionNode or RecordDefinitionNode => null,
+                _ => null
+            };
+        }
+        finally
+        {
+            BindingDiagnostic[] added = _diagnostics.Skip(diagnosticsBefore).ToArray();
+            if (added.Any(x => x.Severity == BindingDiagnosticSeverity.Error))
+            {
+                bool simple = statement is PipelineNode or SetNode or YieldNode or ReturnNode;
+                if (simple && _usedFailedResult && _pendingUndefined.Count == 0)
+                    _diagnostics.RemoveAll(x => x.Severity == BindingDiagnosticSeverity.Error && added.Contains(x) && CascadeCodes.Contains(x.Code));
+                else
+                    _diagnostics.InsertRange(diagnosticsBefore, _pendingUndefined.Where(pending => !added.Any(existing => existing.Code == pending.Code && existing.Message == pending.Message)));
+                foreach (string alias in ResultAliases(statement))
+                    if (!symbols.TryGet(alias, out _))
+                        symbols.MarkFailed(alias);
+            }
+            _pendingUndefined = outerPending;
+            _usedFailedResult = outerUsedFailed;
+        }
+    }
 
     private void RegisterRecord(RecordDefinitionNode record)
     {
@@ -75,12 +141,12 @@ public sealed class SemanticBinder
         var fields = new List<FluRecordField>();
         foreach (RecordFieldNode field in record.Fields)
         {
-            if (!TryResolveType(field.TypeName, out Type? type))
+            if (!TryResolveType(field.TypeName, out Type? type, out string? recordType))
             {
                 _diagnostics.Add(new("FLU-BIND-231", $"Unknown type '{field.TypeName}' in record '{record.Name}'.", field.Span));
                 type = typeof(object);
             }
-            fields.Add(new(field.Name, type!));
+            fields.Add(new(field.Name, type!, recordType));
         }
         try
         {
@@ -99,19 +165,22 @@ public sealed class SemanticBinder
         var parameters = new List<BoundScriptParameter>();
         foreach (DefinitionParameterNode parameter in definition.Parameters)
         {
-            if (!TryResolveType(parameter.TypeName, out Type? type))
+            if (!TryResolveType(parameter.TypeName, out Type? type, out string? parameterRecord))
             {
                 _diagnostics.Add(new("FLU-BIND-201", $"Unknown type '{parameter.TypeName}' in definition '{definition.Name}'.", parameter.Span));
                 type = typeof(object);
             }
-            parameters.Add(new(parameter.RoleName, parameter.Name, type!));
+            parameters.Add(new(parameter.RoleName, parameter.Name, type!, SchemaByName(parameterRecord)));
         }
-        if (!TryResolveType(definition.ReturnTypeName, out Type? returnType))
+        if (!TryResolveType(definition.ReturnTypeName, out Type? returnType, out string? returnRecord))
         {
             _diagnostics.Add(new("FLU-BIND-202", $"Unknown return type '{definition.ReturnTypeName}' in definition '{definition.Name}'.", definition.Span));
             returnType = typeof(object);
         }
-        _scriptCallables.Add(definition.Name, new(definition.Name, definition.Qualifier, definition.Kind, parameters, returnType!, new BoundBlock(Array.Empty<BoundStatement>(), definition.Body.Span), definition.Span));
+        _scriptCallables.Add(definition.Name, new(definition.Name, definition.Qualifier, definition.Kind, parameters, returnType!, new BoundBlock(Array.Empty<BoundStatement>(), definition.Body.Span), definition.Span)
+        {
+            ReturnSchema = SchemaByName(returnRecord)
+        });
     }
 
     private void BindDefinition(DefinitionNode definition)
@@ -120,11 +189,14 @@ public sealed class SemanticBinder
             return;
         var symbols = new SymbolScope(null);
         foreach (BoundScriptParameter parameter in callable.Parameters)
-            symbols.Define(parameter.Name, parameter.Type);
+            symbols.Define(parameter.Name, parameter.Type, parameter.Schema);
         Type? previous = _activeReturnType;
+        FluRecordSchema? previousSchema = _activeReturnSchema;
         _activeReturnType = callable.ReturnType;
+        _activeReturnSchema = callable.ReturnSchema;
         BoundBlock body = BindBlock(definition.Body, symbols);
         _activeReturnType = previous;
+        _activeReturnSchema = previousSchema;
         if (callable.ReturnType != typeof(void) && !ContainsReturn(body))
             _diagnostics.Add(new("FLU-BIND-206", $"Definition '{callable.Name}' does not return {Friendly(callable.ReturnType)}.", definition.Span));
         callable.Body = body;
@@ -212,6 +284,8 @@ public sealed class SemanticBinder
         }
         if (!TryBindValue(node.Value, _activeReturnType == typeof(void) ? null : _activeReturnType, RoleDirection.Input, "RETURN", null, symbols, out BoundValue? value, out _, "WHAT"))
             _diagnostics.Add(new("FLU-BIND-205", $"RETURN value cannot be converted to {Friendly(_activeReturnType)}.", node.Span));
+        else
+            CheckRecordSchema(_activeReturnSchema, value, symbols, "RETURN", node.Span);
         return new(value, node.Span);
     }
 
@@ -227,34 +301,52 @@ public sealed class SemanticBinder
     {
         var stages = new List<BoundStage>();
         Type? pipelineType = null;
+        _pipelineSchema = null;
         foreach (PipelineStageNode stage in pipeline.Stages)
         {
+            int diagnosticsBefore = _diagnostics.Count;
             BoundStage? bound = stage switch
             {
                 SentenceNode sentence => BindSentence(sentence, symbols, pipelineType),
                 FilterStageNode filter => BindFilter(filter, symbols, pipelineType),
                 CheckStageNode check => BindCheck(check, symbols),
                 CollectionStageNode collection => BindCollection(collection, symbols, pipelineType),
+                CalculateStageNode calculate => BindCalculate(calculate, symbols),
+                CollectStageNode collect => BindCollect(collect, symbols, pipelineType),
                 _ => null
             };
-            if (bound is null)
+            // A stage that reported an error defines no result, so its INTO variable is marked as failed instead of
+            // carrying a guessed type into later statements.
+            if (bound is null || _diagnostics.Skip(diagnosticsBefore).Any(x => x.Severity == BindingDiagnosticSeverity.Error))
                 continue;
             stages.Add(bound);
             pipelineType = bound.ResultType;
+            FluRecordSchema? stageSchema = StageSchema(bound, symbols);
+            _pipelineSchema = stageSchema;
+            if (stageSchema is not null)
+                _valueSchemas[bound] = stageSchema;
             if (bound is BoundSentence boundSentence)
                 RegisterOutputs(boundSentence, symbols);
             if (bound is BoundScriptCall scriptCall && scriptCall.ResultAlias is { Length: > 0 })
-                DefineBinding(symbols, scriptCall.ResultAlias, scriptCall.ResultType, scriptCall.Span);
+                DefineBinding(symbols, scriptCall.ResultAlias, scriptCall.ResultType, scriptCall.Span, stageSchema);
             if (bound is BoundRecordCreate recordCreate && recordCreate.ResultAlias is { Length: > 0 })
-                DefineBinding(symbols, recordCreate.ResultAlias, recordCreate.ResultType, recordCreate.Span);
+                DefineBinding(symbols, recordCreate.ResultAlias, recordCreate.ResultType, recordCreate.Span, stageSchema);
             if (bound is BoundFilter { ResultAlias: { Length: > 0 } filterAlias })
-                DefineBinding(symbols, filterAlias, bound.ResultType, bound.Span);
+                DefineBinding(symbols, filterAlias, bound.ResultType, bound.Span, stageSchema);
             if (bound is BoundCheck { ResultAlias: { Length: > 0 } checkAlias })
                 DefineBinding(symbols, checkAlias, typeof(bool), bound.Span);
             if (bound is BoundCollection { ResultAlias: { Length: > 0 } collectionAlias })
-                DefineBinding(symbols, collectionAlias, bound.ResultType, bound.Span);
+                DefineBinding(symbols, collectionAlias, bound.ResultType, bound.Span, stageSchema);
+            if (bound is BoundCalculate { ResultAlias: { Length: > 0 } calculateAlias })
+                DefineBinding(symbols, calculateAlias, bound.ResultType, bound.Span, stageSchema);
+            if (bound is BoundCollect { ResultAlias: { Length: > 0 } collectAlias })
+                DefineBinding(symbols, collectAlias, bound.ResultType, bound.Span, stageSchema);
         }
-        return new(stages, pipelineType, pipeline.Span);
+        var result = new BoundPipeline(stages, pipelineType, pipeline.Span);
+        if (_pipelineSchema is not null)
+            _valueSchemas[result] = _pipelineSchema;
+        _pipelineSchema = null;
+        return result;
     }
 
     private BoundStage? BindSentence(SentenceNode sentence, SymbolScope symbols, Type? pipelineType)
@@ -305,8 +397,21 @@ public sealed class SemanticBinder
         Candidate[] ordered = candidates.OrderBy(x => x.Cost).ThenByDescending(CandidateFit).ThenBy(x => x.Implementation.StableId, StringComparer.Ordinal).ThenBy(x => x.Pattern.StableId, StringComparer.Ordinal).ToArray();
         if (ordered.Length > 1 && ordered[0].Cost == ordered[1].Cost && CandidateFit(ordered[0]) == CandidateFit(ordered[1]))
         {
-            _diagnostics.Add(new("FLU-BIND-011", $"Ambiguous overload for {verb.Name} at cost {ordered[0].Cost}.", sentence.Span, ordered.Where(x => x.Cost == ordered[0].Cost).Select(x => Signature(x.Implementation, x.Pattern)).ToArray()));
-            return null;
+            Candidate[] tied = ordered.Where(x => x.Cost == ordered[0].Cost && CandidateFit(x) == CandidateFit(ordered[0])).ToArray();
+            string[] qualifiers = tied.SelectMany(x => x.Implementation.Qualifiers).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray();
+            bool runtimeText = tied.SelectMany(x => x.Roles).SelectMany(x => x.Values).Any(x => x is BoundTextResolutionValue);
+            string hint = runtimeText
+                ? $" The value is text known only at run time; {(qualifiers.Length > 0 ? $"add a qualifier ({string.Join(", ", qualifiers)}) to choose the overload" : "add a qualifier to choose the overload")}."
+                : string.Empty;
+            // With text known only at run time, an unqualified sentence takes the one overload that needs no
+            // qualifier: the qualified ones (DELETE DIRECTORY ...) are the opt-in variants.
+            Candidate[] unqualified = runtimeText && qualifier is null ? tied.Where(x => x.Implementation.Qualifiers.Count == 0).ToArray() : [];
+            if (unqualified.Length != 1)
+            {
+                _diagnostics.Add(new("FLU-BIND-011", $"Ambiguous overload for {verb.Name} at cost {ordered[0].Cost}.{hint}", sentence.Span, ordered.Where(x => x.Cost == ordered[0].Cost).Select(x => Signature(x.Implementation, x.Pattern)).ToArray()));
+                return null;
+            }
+            ordered = [unqualified[0], .. ordered.Where(x => !ReferenceEquals(x, unqualified[0]))];
         }
         Candidate selected = ordered[0];
         return new BoundSentence(verb, selected.Implementation, selected.Pattern, selected.Roles, sentence.ResultAlias, selected.Cost, sentence.Span);
@@ -322,9 +427,12 @@ public sealed class SemanticBinder
         {
             FluRecordField field = schema.Fields[index];
             if (!TryBindValue(values[index], field.Type, RoleDirection.Input, "MAKE", schema.Name, symbols, out BoundValue? value, out _, field.Name))
-                _diagnostics.Add(new("FLU-BIND-234", $"Cannot bind record field {field.Name} to {Friendly(field.Type)}.", values[index].Span));
+                _diagnostics.Add(new("FLU-BIND-234", $"Cannot bind record field {field.Name} to {DescribeType(field.Type, field.RecordType)}.", values[index].Span));
             else
+            {
+                CheckRecordSchema(SchemaByName(field.RecordType), value, symbols, $"field {field.Name}", values[index].Span);
                 bound.Add(new(field, value!));
+            }
         }
         return new BoundRecordCreate(schema, bound, sentence.ResultAlias, sentence.Span);
     }
@@ -354,9 +462,10 @@ public sealed class SemanticBinder
             }
             if (!TryBindValue(expression, parameter.Type, RoleDirection.Input, callable.Name, null, symbols, out BoundValue? value, out _, parameter.RoleName))
             {
-                _diagnostics.Add(new("FLU-BIND-211", $"Cannot bind {parameter.RoleName} for {callable.Name} to {Friendly(parameter.Type)}.", expression.Span));
+                _diagnostics.Add(new("FLU-BIND-211", $"Cannot bind {parameter.RoleName} for {callable.Name} to {DescribeType(parameter.Type, parameter.Schema?.Name)}.", expression.Span));
                 continue;
             }
+            CheckRecordSchema(parameter.Schema, value, symbols, $"{parameter.RoleName} of {callable.Name}", expression.Span);
             arguments.Add(new(parameter, value!));
             if (values is { Count: > 0 })
                 _diagnostics.Add(new("FLU-BIND-212", $"Call to {callable.Name} has too many values for {parameter.RoleName}.", values.Peek().Span));
@@ -366,8 +475,14 @@ public sealed class SemanticBinder
         return new BoundScriptCall(callable, arguments, sentence.ResultAlias, sentence.Span);
     }
 
-    private static bool TryResolveType(string name, out Type? type)
+    private bool TryResolveType(string name, out Type? type, out string? recordType)
     {
+        recordType = _recordNames.FirstOrDefault(x => x.Equals(name, StringComparison.OrdinalIgnoreCase));
+        if (recordType is not null)
+        {
+            type = typeof(FluRecord);
+            return true;
+        }
         type = name.ToUpperInvariant() switch
         {
             "TEXT" or "STRING" or "URI" => typeof(string),
@@ -458,7 +573,7 @@ public sealed class SemanticBinder
             _diagnostics.Add(new("FLU-BIND-122", $"FILTER requires a collection, got {source.Type.Name}.", filter.Source?.Span ?? filter.Span));
             return null;
         }
-        BoundExpression predicate = BindExpression(filter.Predicate, symbols, element);
+        BoundExpression predicate = WithItemSchema(SchemaOf(source, symbols), () => BindExpression(filter.Predicate, symbols, element));
         if (predicate.Type != typeof(bool))
             _diagnostics.Add(new("FLU-BIND-123", "WHERE expression must be BOOLEAN.", filter.Predicate.Span));
         return new(source, predicate, element, filter.ResultAlias, filter.Span);
@@ -484,10 +599,16 @@ public sealed class SemanticBinder
 
         IntrinsicSemanticKind semantic = intrinsic.Semantic;
         BoundExpression? argument = null;
+        bool selector = semantic is IntrinsicSemanticKind.Sort or IntrinsicSemanticKind.Group or IntrinsicSemanticKind.Distinct or IntrinsicSemanticKind.Sum or IntrinsicSemanticKind.Min or IntrinsicSemanticKind.Max or IntrinsicSemanticKind.Average;
         if (node.Argument is not null)
-            argument = semantic is IntrinsicSemanticKind.Sort or IntrinsicSemanticKind.Group or IntrinsicSemanticKind.Distinct
-                ? BindExpression(node.Argument, symbols, element)
+            argument = selector
+                ? WithItemSchema(SchemaOf(source, symbols), () => BindExpression(node.Argument, symbols, element))
                 : BindExpression(node.Argument, symbols, null);
+        Type valueType = Nullable.GetUnderlyingType(argument?.Type ?? element) ?? argument?.Type ?? element;
+        if (semantic is IntrinsicSemanticKind.Sum or IntrinsicSemanticKind.Average && !IsNumeric(valueType) && valueType != typeof(object))
+            _diagnostics.Add(new("FLU-BIND-167", $"{intrinsic.Name} requires numeric values, got {Friendly(valueType)}; use BY to select a number.", node.Argument?.Span ?? node.Span));
+        if (semantic is IntrinsicSemanticKind.Min or IntrinsicSemanticKind.Max && !IsNumeric(valueType) && !IsTemporal(valueType) && valueType != typeof(object) && !typeof(IComparable).IsAssignableFrom(valueType))
+            _diagnostics.Add(new("FLU-BIND-168", $"{intrinsic.Name} requires comparable values, got {Friendly(valueType)}.", node.Argument?.Span ?? node.Span));
 
         if (semantic is IntrinsicSemanticKind.Take or IntrinsicSemanticKind.Skip && (argument is null || !IsNumeric(argument.Type)))
             _diagnostics.Add(new("FLU-BIND-162", $"{intrinsic.Name} requires a numeric amount.", node.Argument?.Span ?? node.Span));
@@ -512,6 +633,9 @@ public sealed class SemanticBinder
         Type resultType = semantic switch
         {
             IntrinsicSemanticKind.Count => typeof(int),
+            IntrinsicSemanticKind.Sum => IsIntegral(valueType) ? typeof(long) : typeof(decimal),
+            IntrinsicSemanticKind.Average => typeof(decimal),
+            IntrinsicSemanticKind.Min or IntrinsicSemanticKind.Max => argument?.Type ?? element,
             IntrinsicSemanticKind.Group when argument is not null => typeof(CollectionGroup<,>).MakeGenericType(argument.Type, element).MakeArrayType(),
             IntrinsicSemanticKind.Group => typeof(object[]),
             _ => element.MakeArrayType()
@@ -573,7 +697,8 @@ public sealed class SemanticBinder
                 continue;
             if (TryCommonBranchType(thenType, elseType, out Type commonType))
             {
-                if (!parent.Define(name, commonType))
+                FluRecordSchema? thenSchema = thenScope.SchemaOf(name);
+                if (!parent.Define(name, commonType, thenSchema is not null && ReferenceEquals(thenSchema, elseScope.SchemaOf(name)) ? thenSchema : null))
                 {
                     _diagnostics.Add(new("FLU-BIND-133", $"Variable '[{name}]' is already defined in an enclosing scope.", span));
                     continue;
@@ -607,9 +732,10 @@ public sealed class SemanticBinder
         return false;
     }
 
-    private BoundForEach? BindForEach(ForEachNode node, SymbolScope symbols, Type? previousPipelineType = null)
+    private BoundForEach? BindForEach(ForEachNode node, SymbolScope symbols, Type? previousPipelineType = null, FluRecordSchema? previousPipelineSchema = null)
     {
         BoundValue? source;
+        FluRecordSchema? sourceSchema;
         if (node.Source is IdentifierExpression { Name: var name } && name.Equals("THEM", StringComparison.OrdinalIgnoreCase))
         {
             if (previousPipelineType is null)
@@ -618,26 +744,133 @@ public sealed class SemanticBinder
                 return null;
             }
             source = new BoundPipelineValue(previousPipelineType, node.Source.Span);
+            sourceSchema = previousPipelineSchema;
         }
         else if (!TryBindValue(node.Source, null, RoleDirection.Input, "FOR EACH", null, symbols, out source, out _))
         {
             _diagnostics.Add(new("FLU-BIND-140", "FOR EACH source cannot be bound.", node.Source.Span));
             return null;
         }
+        else
+            sourceSchema = SchemaOf(source, symbols);
         Type? element = ClrTypeShape.GetElementType(source!.Type);
         if (element is null)
         {
             _diagnostics.Add(new("FLU-BIND-141", $"FOR EACH requires a collection, got {source.Type.Name}.", node.Source.Span));
             return null;
         }
-        var child = new SymbolScope(symbols);
-        if (!child.Define(node.Variable, element))
+        CollectTarget? target = node.CollectInto is { Length: > 0 } ? new CollectTarget(node.CollectInto) : null;
+        var child = new SymbolScope(symbols, node.Parallelism is not null, target);
+        FluRecordSchema? elementSchema = ContainsRecord(element) ? sourceSchema : null;
+        if (!child.Define(node.Variable, element, elementSchema, iterator: true))
         {
             _diagnostics.Add(new("FLU-BIND-142", $"Iterator '[{node.Variable}]' conflicts with an existing binding.", node.Span));
-            child.DefineLocal(node.Variable, element);
+            child.DefineLocal(node.Variable, element, elementSchema, iterator: true);
         }
-        child.Define("IT", element);
-        return new(node.Variable, source, element, node.Parallelism, BindBlock(node.Body, child), node.Span);
+        // IT always means the innermost loop's element; an outer loop's IT is shadowed, not reused.
+        child.DefineLocal("IT", element, elementSchema, iterator: true);
+        BoundBlock body = BindBlock(node.Body, child);
+        Type? collectElement = null;
+        if (target is not null)
+        {
+            if (target.Yields.Count == 0)
+                _diagnostics.Add(new("FLU-BIND-244", $"FOR EACH ..., COLLECT INTO [{target.Name}] has no YIELD; the list is always empty.", node.Span, Severity: BindingDiagnosticSeverity.Warning));
+            collectElement = CommonType(target.Yields.Select(x => x.Type));
+            FluRecordSchema? collectSchema = CommonSchema(target.Yields.Select(x => x.Schema));
+            DefineBinding(symbols, target.Name, collectElement.MakeArrayType(), node.Span, ContainsRecord(collectElement) ? collectSchema : null);
+        }
+        return new(node.Variable, source, element, node.Parallelism, body, node.Span, target?.Name, collectElement);
+    }
+
+    private BoundSet? BindSet(SetNode node, SymbolScope symbols)
+    {
+        if (!symbols.TryGet(node.Variable, out Type type))
+        {
+            _diagnostics.Add(new("FLU-BIND-245", $"SET [{node.Variable}] requires an existing variable; create it first, for example with CALCULATE ... INTO [{node.Variable}].", node.Span));
+            return null;
+        }
+        if (symbols.IsIterator(node.Variable))
+        {
+            _diagnostics.Add(new("FLU-BIND-246", $"Loop variable '[{node.Variable}]' cannot be changed with SET.", node.Span));
+            return null;
+        }
+        if (symbols.IsOutsideParallel(node.Variable))
+        {
+            _diagnostics.Add(new("FLU-BIND-247", $"SET [{node.Variable}] inside a PARALLEL loop would race with other iterations; use FOR EACH ..., COLLECT INTO [list] with YIELD instead.", node.Span));
+            return null;
+        }
+        if (!TryBindValue(node.Value, type, RoleDirection.Input, "SET", null, symbols, out BoundValue? value, out _, "TO"))
+        {
+            _diagnostics.Add(new("FLU-BIND-248", $"SET value cannot be converted to {DescribeType(type, symbols.SchemaOf(node.Variable)?.Name)} for '[{node.Variable}]'.", node.Value.Span));
+            return null;
+        }
+        CheckRecordSchema(symbols.SchemaOf(node.Variable), value, symbols, $"[{node.Variable}]", node.Value.Span);
+        return new(node.Variable, value!, node.Span);
+    }
+
+    private BoundYield? BindYield(YieldNode node, SymbolScope symbols)
+    {
+        CollectTarget? target = symbols.NearestCollect();
+        if (target is null)
+        {
+            _diagnostics.Add(new("FLU-BIND-243", "YIELD is only valid inside FOR EACH ..., COLLECT INTO [list], DO.", node.Span));
+            return null;
+        }
+        if (!TryBindValue(node.Value, null, RoleDirection.Input, "YIELD", null, symbols, out BoundValue? value, out _))
+        {
+            _diagnostics.Add(new("FLU-BIND-249", "YIELD value cannot be bound.", node.Value.Span));
+            return null;
+        }
+        target.Yields.Add((value!.Type, SchemaOf(value, symbols)));
+        return new(value, node.Span);
+    }
+
+    private BoundCalculate BindCalculate(CalculateStageNode node, SymbolScope symbols) => new(BindExpression(node.Expression, symbols, null), node.ResultAlias, node.Span);
+
+    private BoundCollect? BindCollect(CollectStageNode node, SymbolScope symbols, Type? pipelineType)
+    {
+        Type? declared = null;
+        string? declaredRecord = null;
+        if (node.ElementTypeName is not null && !TryResolveType(node.ElementTypeName, out declared, out declaredRecord))
+        {
+            _diagnostics.Add(new("FLU-BIND-240", $"Unknown COLLECT element type '{node.ElementTypeName}'.", node.Span));
+            return null;
+        }
+        var values = new List<(BoundValue Value, Type ItemType, bool Spread)>();
+        if (node.Values.Count == 0 && pipelineType is not null)
+            values.Add(Item(new BoundPipelineValue(pipelineType, node.Span)));
+        foreach (ExpressionNode expression in node.Values)
+        {
+            if (!TryBindValue(expression, null, RoleDirection.Input, "COLLECT", null, symbols, out BoundValue? value, out _))
+            {
+                _diagnostics.Add(new("FLU-BIND-242", "COLLECT value cannot be bound.", expression.Span));
+                return null;
+            }
+            values.Add(Item(value!));
+        }
+        if (declared is null && values.Count == 0)
+        {
+            _diagnostics.Add(new("FLU-BIND-241", "COLLECT without values needs an element type, for example COLLECT AS TEXT INTO [lines].", node.Span));
+            return null;
+        }
+        Type elementType = declared ?? CommonType(values.Select(x => x.ItemType));
+        foreach ((BoundValue value, Type itemType, _) in values)
+            if (!CanCoerce(itemType, elementType))
+                _diagnostics.Add(new("FLU-BIND-242", $"COLLECT cannot add {Friendly(itemType)} to a list of {Friendly(elementType)}.", value.Span));
+        var result = new BoundCollect(values.Select(x => new BoundCollectItem(x.Value, x.Spread)).ToArray(), elementType, node.ResultAlias, node.Span);
+        FluRecordSchema? schema = SchemaByName(declaredRecord) ?? CommonSchema(values.Select(x => SchemaOf(x.Value, symbols)));
+        if (schema is not null && ContainsRecord(elementType))
+            _valueSchemas[result] = schema;
+        return result;
+
+        (BoundValue Value, Type ItemType, bool Spread) Item(BoundValue value)
+        {
+            Type? element = value.Type == typeof(string) ? null : ClrTypeShape.GetElementType(value.Type);
+            // A list is spread unless the declared element type takes the list itself; CanCoerce alone is not
+            // enough because anything converts to TEXT.
+            bool spread = element is not null && (declared is null || (!declared.IsAssignableFrom(value.Type) && CanCoerce(element, declared)));
+            return (value, spread ? element! : value.Type, spread);
+        }
     }
     private BoundBlock BindBlock(BlockNode block, SymbolScope symbols) => new(BindStatements(block.Statements, symbols), block.Span);
 
@@ -647,7 +880,8 @@ public sealed class SemanticBinder
         BetweenExpression between => BindBetween(between, symbols, itemType),
         UnaryExpression unary => BindUnary(unary, symbols, itemType),
         PredicateExpression predicate => BindPredicate(predicate, symbols, itemType),
-        PropertyExpression property when itemType is not null => BindItemPropertyPath(property, itemType),
+        IdentifierExpression { Name: var name } when itemType is not null && name.Equals("IT", StringComparison.OrdinalIgnoreCase) => ItemSelf(itemType, expression.Span),
+        PropertyExpression property when itemType is not null && IsItemPath(property) => BindItemPropertyPath(property, itemType),
         IdentifierExpression identifier when itemType is not null => BindItemPropertyPath(identifier, itemType),
         _ => TryBindValue(expression, null, RoleDirection.Input, "EXPRESSION", null, symbols, out BoundValue? value, out _) ? new BoundValueExpression(value!, expression.Span) : ErrorExpression(expression)
     };
@@ -680,9 +914,16 @@ public sealed class SemanticBinder
     }
     private BoundExpression BindPredicateOperand(ExpressionNode expression, PredicateDescriptor descriptor, SymbolScope symbols, Type? itemType)
     {
-        if (expression is ReferenceExpression && descriptor.ReferenceOperandType is { } referenceType && TryBindValue(expression, referenceType, RoleDirection.Input, "EXPRESSION", null, symbols, out BoundValue? resolved, out _))
+        if (expression is ReferenceExpression or InterpolatedReferenceExpression && descriptor.ReferenceOperandType is { } referenceType && TryBindValue(expression, referenceType, RoleDirection.Input, "EXPRESSION", null, symbols, out BoundValue? resolved, out _))
             return new BoundValueExpression(resolved!, expression.Span);
-        return BindExpression(expression, symbols, itemType);
+        BoundExpression operand = BindExpression(expression, symbols, itemType);
+        if (descriptor.ReferenceOperandType is { } textTarget && operand.Type == typeof(string) && !descriptor.CanApplyTo(typeof(string)) && _resolvers.CanResolveText(textTarget))
+        {
+            BoundValue? text = operand is BoundValueExpression { Value: var value } ? value : new BoundExpressionValue(operand, operand.Span);
+            if (TryRuntimeText(ref text, textTarget, "EXPRESSION", null, descriptor.Name, ResolutionSourceKind.Interpolation))
+                return new BoundValueExpression(text!, expression.Span);
+        }
+        return operand;
     }
     private BoundExpression BindBinary(BinaryExpression binary, SymbolScope symbols, Type? itemType)
     {
@@ -692,6 +933,18 @@ public sealed class SemanticBinder
         {
             descriptor = new OperatorDescriptor($"operator:unknown:{binary.Operator.ToLowerInvariant()}", binary.Operator, 1);
             _diagnostics.Add(new("FLU-BIND-156", $"Unknown binary operator '{binary.Operator}'.", binary.Span));
+        }
+        if (descriptor.Compatibility == OperatorCompatibilityRule.Arithmetic)
+        {
+            if (!TryArithmeticType(descriptor.Evaluation, left, right, out Type resultType))
+            {
+                _diagnostics.Add(new("FLU-BIND-158", $"Operator '{descriptor.Name}' is not valid for {Friendly(left.Type)} and {Friendly(right.Type)}.", binary.Span));
+                resultType = typeof(object);
+            }
+            var arithmetic = new BoundBinaryExpression(left, descriptor, right, binary.Span, resultType);
+            if (resultType.IsArray && SchemaOf(left, symbols) is { } listSchema)
+                _valueSchemas[arithmetic] = listSchema;
+            return arithmetic;
         }
         ValidateOperatorCompatibility(descriptor, left, right, binary.Span);
         return new BoundBinaryExpression(left, descriptor, right, binary.Span);
@@ -775,34 +1028,62 @@ public sealed class SemanticBinder
     private BoundExpression BindItemPropertyPath(ExpressionNode expression, Type itemType)
     {
         string[] segments = PropertySegments(expression).ToArray();
+        if (segments.Length > 1 && segments[0].Equals("IT", StringComparison.OrdinalIgnoreCase))
+            segments = segments[1..];
         if (segments.Length == 0)
             return ErrorExpression(expression);
         Type currentType = itemType;
-        var properties = new List<PropertyInfo>();
+        FluRecordSchema? schema = ContainsRecord(itemType) ? _itemSchema : null;
+        var steps = new List<Func<object, object?>>();
         foreach (string segment in segments)
         {
-            PropertyInfo? property = currentType.GetProperty(segment, BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+            if (currentType == typeof(FluRecord))
+            {
+                if (schema is null)
+                {
+                    string dynamicName = segment;
+                    steps.Add(instance => ((FluRecord)instance).Get(dynamicName));
+                    currentType = typeof(object);
+                    continue;
+                }
+                if (!schema.TryGetField(segment, out FluRecordField field))
+                {
+                    _diagnostics.Add(new("FLU-BIND-150", $"Record '{schema.Name}' has no field '{segment}'.", expression.Span, Closest(schema.Fields.Select(x => x.Name), segment)));
+                    return new BoundValueExpression(new BoundConstantValue(null, typeof(object), expression.Span), expression.Span);
+                }
+                string fieldName = field.Name;
+                steps.Add(instance => ((FluRecord)instance).Get(fieldName));
+                currentType = field.Type;
+                schema = SchemaByName(field.RecordType);
+                continue;
+            }
+            PropertyInfo? property = FindProperty(currentType, segment);
             if (property is null)
             {
                 string[] suggestions = ClosestProperties(currentType, segment);
                 _diagnostics.Add(new("FLU-BIND-150", $"'{Friendly(currentType)}' has no property '{segment}'.", expression.Span, suggestions));
                 return new BoundValueExpression(new BoundConstantValue(null, typeof(object), expression.Span), expression.Span);
             }
-            properties.Add(property);
+            steps.Add(instance => property.GetValue(instance));
             currentType = property.PropertyType;
+            if (!ContainsRecord(currentType))
+                schema = null;
         }
         object? Access(object instance)
         {
             object? current = instance;
-            foreach (PropertyInfo property in properties)
+            foreach (Func<object, object?> step in steps)
             {
                 if (current is null)
                     return null;
-                current = property.GetValue(current);
+                current = step(current);
             }
             return current;
         }
-        return new BoundItemPropertyExpression(string.Join('.', segments), currentType, Access, expression.Span);
+        var result = new BoundItemPropertyExpression(string.Join('.', segments), currentType, Access, expression.Span);
+        if (schema is not null && ContainsRecord(currentType))
+            _valueSchemas[result] = schema;
+        return result;
     }
     private static IEnumerable<string> PropertySegments(ExpressionNode expression)
     {
@@ -818,7 +1099,41 @@ public sealed class SemanticBinder
                 break;
         }
     }
-    private static string[] ClosestProperties(Type type, string requested) => type.GetProperties(BindingFlags.Public | BindingFlags.Instance).Select(x => (x.Name, Distance: EditDistance(x.Name, requested))).OrderBy(x => x.Distance).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase).Take(3).Select(x => x.Name).ToArray();
+    private static string[] ClosestProperties(Type type, string requested) => Closest(AllProperties(type).Select(x => x.Name), requested);
+    private static string[] Closest(IEnumerable<string> names, string requested) => names.Distinct(StringComparer.OrdinalIgnoreCase).Select(name => (Name: name, Distance: EditDistance(name, requested))).OrderBy(x => x.Distance).ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase).Take(3).Select(x => x.Name).ToArray();
+    private static IEnumerable<PropertyInfo> AllProperties(Type type)
+    {
+        IEnumerable<PropertyInfo> properties = type.GetProperties(BindingFlags.Public | BindingFlags.Instance);
+        if (type.IsInterface)
+            properties = properties.Concat(type.GetInterfaces().SelectMany(x => x.GetProperties(BindingFlags.Public | BindingFlags.Instance)));
+        return properties.Where(x => x.GetIndexParameters().Length == 0);
+    }
+    /// <summary>Finds a public instance property, including one an interface inherits from its base interfaces.</summary>
+    private static PropertyInfo? FindProperty(Type type, string name)
+    {
+        PropertyInfo[] matches = AllProperties(type).Where(x => x.Name.Equals(name, StringComparison.OrdinalIgnoreCase)).ToArray();
+        return matches.FirstOrDefault(x => x.Name.Equals(name, StringComparison.Ordinal)) ?? matches.FirstOrDefault();
+    }
+    private static bool IsItemPath(ExpressionNode expression) => expression switch
+    {
+        IdentifierExpression => true,
+        PropertyExpression property => IsItemPath(property.Target),
+        _ => false
+    };
+    private static BoundItemPropertyExpression ItemSelf(Type itemType, TextSpan span) => new("IT", itemType, static instance => instance, span);
+    private BoundExpression WithItemSchema(FluRecordSchema? schema, Func<BoundExpression> bind)
+    {
+        FluRecordSchema? previous = _itemSchema;
+        _itemSchema = schema;
+        try
+        {
+            return bind();
+        }
+        finally
+        {
+            _itemSchema = previous;
+        }
+    }
     private static int EditDistance(string left, string right)
     {
         left = left.ToUpperInvariant();
@@ -859,21 +1174,28 @@ public sealed class SemanticBinder
             case BinaryExpression or BetweenExpression or UnaryExpression or PredicateExpression:
                 BoundExpression expressionValue = BindExpression(expression, symbols, null);
                 bound = new BoundExpressionValue(expressionValue, expression.Span);
-                return ApplyExpected(ref bound, expected, expression.Span, out cost);
+                return ApplyExpectedOrResolve(ref bound, expected, expression.Span, verb, qualifier, roleName, out cost);
             case VariableExpression variable:
                 if (!symbols.TryGet(variable.Name, out Type variableType))
                 {
+                    NoteUndefined(variable.Name, variable.Span, symbols);
                     bound = null;
                     cost = 0;
                     return false;
                 }
                 bound = new BoundVariableValue(variable.Name, variableType, false, variable.Span);
-                return ApplyExpected(ref bound, expected, variable.Span, out cost);
+                return ApplyExpectedOrResolve(ref bound, expected, variable.Span, verb, qualifier, roleName, out cost);
             case PropertyExpression property:
                 if (TryBindProperty(property, symbols, out BoundPropertyValue? propertyValue))
                 {
                     bound = propertyValue;
-                    return ApplyExpected(ref bound, expected, property.Span, out cost);
+                    return ApplyExpectedOrResolve(ref bound, expected, property.Span, verb, qualifier, roleName, out cost);
+                }
+                if (RootVariable(property) is not null)
+                {
+                    bound = null;
+                    cost = 0;
+                    return false;
                 }
                 if (expected is not null && ResolveText(string.Join('.', PropertySegments(property)), expected, property.Span, verb, qualifier, roleName, ResolutionSourceKind.Identifier, out bound, out cost))
                     return true;
@@ -881,19 +1203,25 @@ public sealed class SemanticBinder
                 cost = 0;
                 return false;
             case InterpolatedStringExpression interpolation:
-                var parts = new List<BoundValue>();
-                foreach (ExpressionNode part in interpolation.Parts)
+                if (!TryBindInterpolation(interpolation.Parts, interpolation.Span, verb, qualifier, symbols, out bound))
                 {
-                    if (!TryBindValue(part, null, RoleDirection.Input, verb, qualifier, symbols, out BoundValue? partValue, out _))
-                    {
-                        bound = null;
-                        cost = 0;
-                        return false;
-                    }
-                    parts.Add(partValue!);
+                    cost = 0;
+                    return false;
                 }
-                bound = new BoundInterpolatedValue(parts, interpolation.Span);
-                return ApplyExpected(ref bound, expected, interpolation.Span, out cost);
+                return ApplyExpectedOrResolve(ref bound, expected, interpolation.Span, verb, qualifier, roleName, out cost);
+            case InterpolatedReferenceExpression interpolatedReference:
+                if (!TryBindInterpolation(interpolatedReference.Parts, interpolatedReference.Span, verb, qualifier, symbols, out bound))
+                {
+                    cost = 0;
+                    return false;
+                }
+                if (expected is null || expected == typeof(string) || expected == typeof(object))
+                {
+                    cost = 0;
+                    return true;
+                }
+                cost = 4;
+                return TryRuntimeText(ref bound, expected, verb, qualifier, roleName, ResolutionSourceKind.Reference);
             case LiteralExpression literal:
                 if (literal.Value is null)
                 {
@@ -940,7 +1268,7 @@ public sealed class SemanticBinder
                 if (identifier.Name.Equals("IT", StringComparison.OrdinalIgnoreCase) && symbols.TryGet("IT", out Type itemType))
                 {
                     bound = new BoundVariableValue("it", itemType, false, identifier.Span);
-                    return ApplyExpected(ref bound, expected, identifier.Span, out cost);
+                    return ApplyExpectedOrResolve(ref bound, expected, identifier.Span, verb, qualifier, roleName, out cost);
                 }
                 if (expected is null)
                 {
@@ -974,6 +1302,118 @@ public sealed class SemanticBinder
         cost = 0;
         return false;
     }
+    /// <summary>
+    /// Applies the conversion planner and, when no conversion exists, accepts run-time text for a type the
+    /// resolvers understand (FILE, DIRECTORY, URI, enums, parseable values). Run-time resolution costs more than
+    /// any literal or conversion so exact overloads still win.
+    /// </summary>
+    private bool ApplyExpectedOrResolve(ref BoundValue? value, Type? expected, TextSpan span, string verb, string? qualifier, string? roleName, out int cost)
+    {
+        BoundValue? original = value;
+        if (ApplyExpected(ref value, expected, span, out cost))
+            return true;
+        value = original;
+        cost = RuntimeResolutionCost;
+        return TryRuntimeText(ref value, expected, verb, qualifier, roleName, ResolutionSourceKind.Interpolation);
+    }
+    private const int RuntimeResolutionCost = 8;
+    private bool TryRuntimeText(ref BoundValue? value, Type? expected, string verb, string? qualifier, string? roleName, ResolutionSourceKind sourceKind)
+    {
+        if (value is null || expected is null || value.Type != typeof(string) || !_resolvers.CanResolveText(expected))
+            return false;
+        var context = new ResolutionContext(expected, roleName, verb, qualifier, _services, SourceKind: sourceKind);
+        ValueResolverRegistry resolvers = _resolvers;
+        Type target = expected;
+        value = new BoundTextResolutionValue(value, target, text => resolvers.Resolve(text, target, context), value.Span, ProbeShape(value, target, context));
+        return true;
+    }
+    /// <summary>
+    /// Resolves the literal skeleton of an interpolation ("[dir]/report.md" becomes "x/report.md") so overload
+    /// ranking can see that the text is shaped like a file path. Returns null when there is no literal text.
+    /// </summary>
+    private object? ProbeShape(BoundValue value, Type target, ResolutionContext context)
+    {
+        if (value is not BoundInterpolatedValue interpolated || !interpolated.Parts.Any(x => x is BoundConstantValue { Value: string { Length: > 0 } }))
+            return null;
+        string skeleton = string.Concat(interpolated.Parts.Select(x => x is BoundConstantValue { Value: string text } ? text : "x"));
+        try
+        {
+            ResolutionResult result = _resolvers.Resolve(skeleton, target, context);
+            return result.Success ? result.Value : null;
+        }
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException or FormatException or IOException)
+        {
+            return null;
+        }
+    }
+    private bool TryBindInterpolation(IReadOnlyList<ExpressionNode> source, TextSpan span, string verb, string? qualifier, SymbolScope symbols, out BoundValue? bound)
+    {
+        var parts = new List<BoundValue>();
+        _interpolationDepth++;
+        try
+        {
+            foreach (ExpressionNode part in source)
+            {
+                if (!TryBindValue(part, null, RoleDirection.Input, verb, qualifier, symbols, out BoundValue? partValue, out _))
+                {
+                    bound = null;
+                    return false;
+                }
+                parts.Add(partValue!);
+            }
+        }
+        finally
+        {
+            _interpolationDepth--;
+        }
+        bound = new BoundInterpolatedValue(parts, span);
+        return true;
+    }
+    /// <summary>
+    /// Errors that only say a value could not be used. When a statement reads the result of a statement that already
+    /// failed, these follow from the first error and are dropped; errors about names, fields or structure are kept.
+    /// </summary>
+    private static readonly HashSet<string> CascadeCodes = new(StringComparer.Ordinal)
+    {
+        "FLU-BIND-010", "FLU-BIND-011", "FLU-BIND-120", "FLU-BIND-122", "FLU-BIND-123", "FLU-BIND-124", "FLU-BIND-130",
+        "FLU-BIND-140", "FLU-BIND-141", "FLU-BIND-151", "FLU-BIND-152", "FLU-BIND-153", "FLU-BIND-157", "FLU-BIND-158",
+        "FLU-BIND-160", "FLU-BIND-161", "FLU-BIND-162", "FLU-BIND-165", "FLU-BIND-167", "FLU-BIND-168", "FLU-BIND-170",
+        "FLU-BIND-205", "FLU-BIND-211", "FLU-BIND-234", "FLU-BIND-242", "FLU-BIND-248", "FLU-BIND-249"
+    };
+    private static IEnumerable<string> ResultAliases(StatementNode statement) => statement switch
+    {
+        PipelineNode pipeline => pipeline.Stages.Select(stage => stage switch
+        {
+            SentenceNode sentence => sentence.ResultAlias,
+            FilterStageNode filter => filter.ResultAlias,
+            CheckStageNode check => check.ResultAlias,
+            CollectionStageNode collection => collection.ResultAlias,
+            CalculateStageNode calculate => calculate.ResultAlias,
+            CollectStageNode collect => collect.ResultAlias,
+            _ => null
+        }).OfType<string>(),
+        ForEachNode { CollectInto: { } target } => [target],
+        _ => []
+    };
+    private void NoteUndefined(string name, TextSpan span, SymbolScope symbols)
+    {
+        if (symbols.IsFailed(name))
+        {
+            _usedFailedResult = true;
+            return;
+        }
+        string message = _interpolationDepth > 0
+            ? $"Variable '[{name}]' is not defined. To write literal brackets in text, escape them as \\[ and \\]."
+            : $"Variable '[{name}]' is not defined.";
+        if (!_pendingUndefined.Any(x => x.Message == message && x.Span == span))
+            _pendingUndefined.Add(new("FLU-BIND-135", message, span));
+    }
+    private static VariableExpression? RootVariable(ExpressionNode expression) => expression switch
+    {
+        VariableExpression variable => variable,
+        PropertyExpression property => RootVariable(property.Target),
+        _ => null
+    };
     private bool ApplyExpected(ref BoundValue? value, Type? expected, TextSpan span, out int cost)
     {
         if (expected is null)
@@ -1018,43 +1458,80 @@ public sealed class SemanticBinder
         if (sentence.ResultAlias is { Length: > 0 } alias)
             DefineBinding(symbols, alias, sentence.ResultType, sentence.Span);
     }
-    private void DefineBinding(SymbolScope symbols, string name, Type type, TextSpan span)
+    private void DefineBinding(SymbolScope symbols, string name, Type type, TextSpan span, FluRecordSchema? schema = null)
     {
-        if (!symbols.Define(name, type))
+        if (!symbols.Define(name, type, schema))
             _diagnostics.Add(new("FLU-BIND-131", $"Variable '[{name}]' is already defined; bindings are immutable.", span));
     }
 
-    private static int CandidateFit(Candidate candidate) => candidate.Roles.SelectMany(x => x.Values).OfType<BoundConstantValue>().Sum(value => value.Value switch
+    private static int CandidateFit(Candidate candidate) => candidate.Roles.SelectMany(x => x.Values).Sum(value => value switch
     {
-        FileInfo file when file.Exists => 3,
-        DirectoryInfo directory when directory.Exists => 3,
-        FileInfo file when !string.IsNullOrEmpty(file.Extension) => 1,
+        BoundConstantValue constant => constant.Value switch
+        {
+            FileInfo file when file.Exists => 3,
+            DirectoryInfo directory when directory.Exists => 3,
+            FileInfo file when !string.IsNullOrEmpty(file.Extension) => 1,
+            _ => 0
+        },
+        BoundTextResolutionValue { Probe: FileInfo probe } when !string.IsNullOrEmpty(probe.Extension) => 1,
         _ => 0
     });
-    private static bool TryBindProperty(PropertyExpression property, SymbolScope symbols, out BoundPropertyValue? bound)
+    private bool TryBindProperty(PropertyExpression property, SymbolScope symbols, out BoundPropertyValue? bound)
     {
-        if (!TryRoot(property.Target, symbols, out BoundValue? target) || !TryCompileAccessor(target!.Type, property.Property, out Type? type, out Func<object, object?>? accessor))
-        {
-            bound = null;
-            return false;
-        }
-        bound = new(target, property.Property, type!, accessor!, property.Span);
-        return true;
+        bound = null;
+        return TryRoot(property.Target, symbols, out BoundValue? target) && TryAccessor(target!, property.Property, property.Span, symbols, out bound);
     }
-    private static bool TryRoot(ExpressionNode expression, SymbolScope symbols, out BoundValue? value)
+    private bool TryRoot(ExpressionNode expression, SymbolScope symbols, out BoundValue? value)
     {
-        if (expression is VariableExpression variable && symbols.TryGet(variable.Name, out Type type))
+        if (expression is VariableExpression variable)
         {
-            value = new BoundVariableValue(variable.Name, type, false, variable.Span);
-            return true;
+            if (symbols.TryGet(variable.Name, out Type type))
+            {
+                value = new BoundVariableValue(variable.Name, type, false, variable.Span);
+                return true;
+            }
+            NoteUndefined(variable.Name, variable.Span, symbols);
         }
-        if (expression is PropertyExpression property && TryRoot(property.Target, symbols, out BoundValue? nested) && TryCompileAccessor(nested!.Type, property.Property, out Type? propertyType, out Func<object, object?>? accessor))
+        if (expression is PropertyExpression property && TryRoot(property.Target, symbols, out BoundValue? nested) && TryAccessor(nested!, property.Property, property.Span, symbols, out BoundPropertyValue? access))
         {
-            value = new BoundPropertyValue(nested, property.Property, propertyType!, accessor!, property.Span);
+            value = access;
             return true;
         }
         value = null;
         return false;
+    }
+    /// <summary>Binds one member access. Record fields are typed by the record declaration when it is known.</summary>
+    private bool TryAccessor(BoundValue target, string name, TextSpan span, SymbolScope symbols, out BoundPropertyValue? bound)
+    {
+        if (target.Type == typeof(FluRecord))
+        {
+            FluRecordSchema? schema = SchemaOf(target, symbols);
+            if (schema is null)
+            {
+                bound = new(target, name, typeof(object), instance => ((FluRecord)instance).Get(name), span);
+                return true;
+            }
+            if (!schema.TryGetField(name, out FluRecordField field))
+            {
+                _diagnostics.Add(new("FLU-BIND-235", $"Record '{schema.Name}' has no field '{name}'.", span, Closest(schema.Fields.Select(x => x.Name), name)));
+                bound = null;
+                return false;
+            }
+            string fieldName = field.Name;
+            bound = new(target, field.Name, field.Type, instance => ((FluRecord)instance).Get(fieldName), span);
+            if (SchemaByName(field.RecordType) is { } nested)
+                _valueSchemas[bound] = nested;
+            return true;
+        }
+        if (!TryCompileAccessor(target.Type, name, out Type? type, out Func<object, object?>? accessor))
+        {
+            bound = null;
+            return false;
+        }
+        bound = new(target, name, type!, accessor!, span);
+        if (ContainsRecord(type!) && SchemaOf(target, symbols) is { } inherited)
+            _valueSchemas[bound] = inherited;
+        return true;
     }
     private static bool TryCompileAccessor(Type type, string propertyName, out Type? propertyType, out Func<object, object?>? accessor)
     {
@@ -1064,7 +1541,7 @@ public sealed class SemanticBinder
             accessor = instance => ((FluRecord)instance).Get(propertyName);
             return true;
         }
-        PropertyInfo? property = type.GetProperty(propertyName, BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+        PropertyInfo? property = FindProperty(type, propertyName);
         if (property is null)
         {
             propertyType = null;
@@ -1072,7 +1549,7 @@ public sealed class SemanticBinder
             return false;
         }
         var instanceParameter = System.Linq.Expressions.Expression.Parameter(typeof(object), "instance");
-        var cast = System.Linq.Expressions.Expression.Convert(instanceParameter, type);
+        var cast = System.Linq.Expressions.Expression.Convert(instanceParameter, property.DeclaringType ?? type);
         var read = System.Linq.Expressions.Expression.Property(cast, property);
         accessor = System.Linq.Expressions.Expression.Lambda<Func<object, object?>>(System.Linq.Expressions.Expression.Convert(read, typeof(object)), instanceParameter).Compile();
         propertyType = property.PropertyType;
@@ -1093,6 +1570,174 @@ public sealed class SemanticBinder
         return false;
     }
     private static bool IsNumeric(Type type) => Type.GetTypeCode(Nullable.GetUnderlyingType(type) ?? type) is TypeCode.Byte or TypeCode.SByte or TypeCode.Int16 or TypeCode.UInt16 or TypeCode.Int32 or TypeCode.UInt32 or TypeCode.Int64 or TypeCode.UInt64 or TypeCode.Single or TypeCode.Double or TypeCode.Decimal;
+    private static bool IsIntegral(Type type) => Type.GetTypeCode(Nullable.GetUnderlyingType(type) ?? type) is TypeCode.Byte or TypeCode.SByte or TypeCode.Int16 or TypeCode.UInt16 or TypeCode.Int32 or TypeCode.UInt32 or TypeCode.Int64;
+
+    /// <summary>
+    /// Integer width of an arithmetic operand: 32 or 64 for integers and for literals written without a decimal point,
+    /// 0 otherwise. A literal such as 1.0 keeps its scale, so it stays a NUMBER.
+    /// </summary>
+    private static int IntegralWidth(BoundExpression expression)
+    {
+        Type type = Nullable.GetUnderlyingType(expression.Type) ?? expression.Type;
+        if (expression is BoundValueExpression { Value: BoundConstantValue { Value: decimal literal } } && literal.Scale == 0)
+            return literal is >= int.MinValue and <= int.MaxValue ? 32 : literal is >= long.MinValue and <= long.MaxValue ? 64 : 0;
+        return Type.GetTypeCode(type) switch
+        {
+            TypeCode.Byte or TypeCode.SByte or TypeCode.Int16 or TypeCode.UInt16 or TypeCode.Int32 => 32,
+            TypeCode.UInt32 or TypeCode.Int64 => 64,
+            _ => 0
+        };
+    }
+
+    /// <summary>
+    /// Result type of + - * / %. Whole numbers stay whole (INTEGER, widening to 64 bits) except for division,
+    /// which is always NUMBER. + joins text when either side is text and appends to a list when the left side
+    /// is a list. Dates and durations support date ± duration, date - date and duration ± duration.
+    /// </summary>
+    private bool TryArithmeticType(OperatorEvaluationKind operation, BoundExpression left, BoundExpression right, out Type result)
+    {
+        Type l = Nullable.GetUnderlyingType(left.Type) ?? left.Type;
+        Type r = Nullable.GetUnderlyingType(right.Type) ?? right.Type;
+        Type? leftElement = l == typeof(string) ? null : ClrTypeShape.GetElementType(l);
+        if (operation == OperatorEvaluationKind.Add && leftElement is not null)
+        {
+            Type? rightElement = r == typeof(string) ? null : ClrTypeShape.GetElementType(r);
+            result = leftElement.MakeArrayType();
+            return CanCoerce(rightElement ?? r, leftElement);
+        }
+        if (operation == OperatorEvaluationKind.Add && (l == typeof(string) || r == typeof(string)))
+        {
+            result = typeof(string);
+            return true;
+        }
+        if (l == typeof(object) || r == typeof(object))
+        {
+            result = typeof(object);
+            return true;
+        }
+        if (IsNumeric(l) && IsNumeric(r))
+        {
+            int width = Math.Min(IntegralWidth(left), IntegralWidth(right)) == 0 ? 0 : Math.Max(IntegralWidth(left), IntegralWidth(right));
+            result = operation == OperatorEvaluationKind.Divide || width == 0 ? typeof(decimal) : width == 64 ? typeof(long) : typeof(int);
+            return true;
+        }
+        if (operation is OperatorEvaluationKind.Add or OperatorEvaluationKind.Subtract)
+        {
+            bool leftDate = l == typeof(DateTime) || l == typeof(DateTimeOffset) || l == typeof(DateOnly);
+            if (leftDate && r == typeof(TimeSpan) || l == typeof(TimeSpan) && r == typeof(TimeSpan))
+            {
+                result = l;
+                return true;
+            }
+            if (operation == OperatorEvaluationKind.Subtract && leftDate && l == r)
+            {
+                result = typeof(TimeSpan);
+                return true;
+            }
+        }
+        result = typeof(object);
+        return false;
+    }
+
+    private bool CanCoerce(Type source, Type target)
+    {
+        Type s = Nullable.GetUnderlyingType(source) ?? source;
+        Type t = Nullable.GetUnderlyingType(target) ?? target;
+        if (t == typeof(object) || s == t || t.IsAssignableFrom(s) || IsNumeric(s) && IsNumeric(t) || t == typeof(string))
+            return true;
+        return _conversions.CanConvert(s, t, out _, out _);
+    }
+
+    private static Type CommonType(IEnumerable<Type> source)
+    {
+        Type[] types = source.Distinct().ToArray();
+        if (types.Length == 0)
+            return typeof(object);
+        if (types.Length == 1)
+            return types[0];
+        if (types.All(IsNumeric))
+            return types.All(IsIntegral) ? typeof(long) : typeof(decimal);
+        Type common = types[0];
+        foreach (Type type in types.Skip(1))
+        {
+            if (!TryCommonBranchType(common, type, out Type next))
+                return typeof(object);
+            common = next;
+        }
+        return common;
+    }
+
+    private static FluRecordSchema? CommonSchema(IEnumerable<FluRecordSchema?> source)
+    {
+        FluRecordSchema?[] schemas = source.Distinct().ToArray();
+        return schemas.Length == 1 ? schemas[0] : null;
+    }
+
+    private static bool ContainsRecord(Type type)
+    {
+        if (type == typeof(FluRecord))
+            return true;
+        if (type.IsArray)
+            return ContainsRecord(type.GetElementType()!);
+        return type.IsGenericType && type.GetGenericArguments().Any(ContainsRecord);
+    }
+
+    private FluRecordSchema? SchemaByName(string? name) => name is not null && _recordSchemas.TryGetValue(name, out FluRecordSchema? schema) ? schema : null;
+
+    private FluRecordSchema? SchemaOf(BoundValue? value, SymbolScope symbols)
+    {
+        if (value is null || !ContainsRecord(value.Type) && value is not BoundConversionValue)
+            return null;
+        if (_valueSchemas.TryGetValue(value, out FluRecordSchema? annotated))
+            return annotated;
+        return value switch
+        {
+            BoundVariableValue variable => symbols.SchemaOf(variable.Name),
+            BoundPipelineValue => _pipelineSchema,
+            BoundConversionValue conversion => SchemaOf(conversion.Source, symbols),
+            BoundExpressionValue expression => SchemaOf(expression.Expression, symbols),
+            _ => null
+        };
+    }
+
+    private FluRecordSchema? SchemaOf(BoundExpression expression, SymbolScope symbols)
+    {
+        if (_valueSchemas.TryGetValue(expression, out FluRecordSchema? annotated))
+            return annotated;
+        return expression switch
+        {
+            BoundValueExpression value => SchemaOf(value.Value, symbols),
+            BoundItemPropertyExpression { Property: "IT" } when ContainsRecord(expression.Type) => _itemSchema,
+            _ => null
+        };
+    }
+
+    private FluRecordSchema? StageSchema(BoundStage stage, SymbolScope symbols)
+    {
+        if (!ContainsRecord(stage.ResultType))
+            return null;
+        return stage switch
+        {
+            BoundRecordCreate create => create.Schema,
+            BoundScriptCall call => call.Callable.ReturnSchema,
+            BoundFilter filter => SchemaOf(filter.Source, symbols),
+            BoundCollection collection => collection.Argument is not null && collection.Semantic is IntrinsicSemanticKind.Min or IntrinsicSemanticKind.Max ? SchemaOf(collection.Argument, symbols) : SchemaOf(collection.Source, symbols),
+            BoundCollect collect => _valueSchemas.GetValueOrDefault(collect),
+            BoundCalculate calculate => SchemaOf(calculate.Expression, symbols),
+            _ => null
+        };
+    }
+
+    private void CheckRecordSchema(FluRecordSchema? expected, BoundValue? value, SymbolScope symbols, string target, TextSpan span)
+    {
+        if (expected is null || value is null)
+            return;
+        FluRecordSchema? actual = SchemaOf(value, symbols);
+        if (actual is not null && !ReferenceEquals(actual, expected))
+            _diagnostics.Add(new("FLU-BIND-236", $"{target} expects record {expected.Name}, got {actual.Name}.", span));
+    }
+
+    private static string DescribeType(Type type, string? recordName) => recordName ?? Friendly(type);
     private static string Friendly(Type type) => type.IsGenericType ? $"{type.Name[..type.Name.IndexOf('`')]}<{string.Join(',', type.GetGenericArguments().Select(Friendly))}>" : type.Name;
     private static string DescribeTypes(IReadOnlyList<Type> types) => types.Count == 0 ? "any" : string.Join(", ", types.Select(Friendly));
     private static string Signature(VerbImplementationDescriptor implementation, SentencePattern pattern) => $"{implementation.Name}({string.Join(", ", pattern.Roles.Select(role => $"{role.Name}:{role.ValueType.Name}:{role.Cardinality}"))})";
@@ -1101,18 +1746,40 @@ public sealed class SemanticBinder
     {
         public static CandidateResult Ok(Candidate candidate) => new(candidate, string.Empty); public static CandidateResult Fail(string reason) => new(null, reason);
     }
-    private sealed class SymbolScope(SymbolScope? parent)
+    /// <summary>A FOR EACH ..., COLLECT INTO target and the static types of the values its body yields.</summary>
+    private sealed class CollectTarget(string name)
+    {
+        public string Name { get; } = name;
+        public List<(Type Type, FluRecordSchema? Schema)> Yields { get; } = [];
+    }
+
+    private sealed class SymbolScope(SymbolScope? parent, bool parallelBoundary = false, CollectTarget? collect = null)
     {
         private readonly Dictionary<string, Type> _symbols = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, FluRecordSchema> _schemas = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _iterators = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _failed = new(StringComparer.OrdinalIgnoreCase);
         public IReadOnlyDictionary<string, Type> LocalSymbols => _symbols;
-        public bool Define(string name, Type type)
+        /// <summary>Records that the statement meant to define the variable failed to bind.</summary>
+        public void MarkFailed(string name) => _failed.Add(name);
+        public bool IsFailed(string name) => !_symbols.ContainsKey(name) && (_failed.Contains(name) || parent?.IsFailed(name) == true);
+        public bool Define(string name, Type type, FluRecordSchema? schema = null, bool iterator = false)
         {
             if (_symbols.ContainsKey(name) || (parent is not null && parent.TryGet(name, out _)))
                 return false;
-            _symbols[name] = type;
+            DefineLocal(name, type, schema, iterator);
             return true;
         }
-        public void DefineLocal(string name, Type type) => _symbols[name] = type;
+        public void DefineLocal(string name, Type type, FluRecordSchema? schema = null, bool iterator = false)
+        {
+            _symbols[name] = type;
+            if (schema is not null)
+                _schemas[name] = schema;
+            else
+                _schemas.Remove(name);
+            if (iterator)
+                _iterators.Add(name);
+        }
         public bool TryGetLocal(string name, out Type type) => _symbols.TryGetValue(name, out type!);
         public bool TryGet(string name, out Type type)
         {
@@ -1123,5 +1790,30 @@ public sealed class SemanticBinder
             type = null!;
             return false;
         }
+        public FluRecordSchema? SchemaOf(string name) => _symbols.ContainsKey(name) ? _schemas.GetValueOrDefault(name) : parent?.SchemaOf(name);
+        public bool IsIterator(string name) => _symbols.ContainsKey(name) ? _iterators.Contains(name) : parent?.IsIterator(name) == true;
+        /// <summary>True when the variable is defined outside the nearest enclosing PARALLEL loop body.</summary>
+        public bool IsOutsideParallel(string name)
+        {
+            bool crossed = false;
+            for (SymbolScope? scope = this; scope is not null; scope = scope.Parent)
+            {
+                if (scope._symbols.ContainsKey(name))
+                    return crossed;
+                if (scope.ParallelBoundary)
+                    crossed = true;
+            }
+            return false;
+        }
+        public CollectTarget? NearestCollect()
+        {
+            for (SymbolScope? scope = this; scope is not null; scope = scope.Parent)
+                if (scope.Collect is not null)
+                    return scope.Collect;
+            return null;
+        }
+        private SymbolScope? Parent => parent;
+        private bool ParallelBoundary => parallelBoundary;
+        private CollectTarget? Collect => collect;
     }
 }

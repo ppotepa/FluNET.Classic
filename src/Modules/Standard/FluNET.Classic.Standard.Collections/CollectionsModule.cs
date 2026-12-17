@@ -19,6 +19,10 @@ public sealed class CollectionsModule : LanguageModule
         new("intrinsic:collections:take", "TAKE", IntrinsicSyntaxKind.CollectionAmountFrom, Execution: IntrinsicExecutionKind.Streaming, Semantic: IntrinsicSemanticKind.Take),
         new("intrinsic:collections:skip", "SKIP", IntrinsicSyntaxKind.CollectionAmountFrom, Execution: IntrinsicExecutionKind.Streaming, Semantic: IntrinsicSemanticKind.Skip),
         new("intrinsic:collections:distinct", "DISTINCT", IntrinsicSyntaxKind.CollectionDistinct, Execution: IntrinsicExecutionKind.Streaming, StrategyType: typeof(CollectionEquality), Semantic: IntrinsicSemanticKind.Distinct),
-        new("intrinsic:collections:count", "COUNT", IntrinsicSyntaxKind.CollectionSourceOptional, Execution: IntrinsicExecutionKind.Scalar, Semantic: IntrinsicSemanticKind.Count)
+        new("intrinsic:collections:count", "COUNT", IntrinsicSyntaxKind.CollectionSourceOptional, Execution: IntrinsicExecutionKind.Scalar, Semantic: IntrinsicSemanticKind.Count),
+        new("intrinsic:collections:sum", "SUM", IntrinsicSyntaxKind.CollectionSelectorOptional, Execution: IntrinsicExecutionKind.Scalar, Semantic: IntrinsicSemanticKind.Sum),
+        new("intrinsic:collections:min", "MIN", IntrinsicSyntaxKind.CollectionSelectorOptional, Execution: IntrinsicExecutionKind.Scalar, Semantic: IntrinsicSemanticKind.Min),
+        new("intrinsic:collections:max", "MAX", IntrinsicSyntaxKind.CollectionSelectorOptional, Execution: IntrinsicExecutionKind.Scalar, Semantic: IntrinsicSemanticKind.Max),
+        new("intrinsic:collections:average", "AVERAGE", IntrinsicSyntaxKind.CollectionSelectorOptional, Execution: IntrinsicExecutionKind.Scalar, Semantic: IntrinsicSemanticKind.Average)
     };
 }

@@ -34,10 +34,13 @@ public sealed class ClassicEngine
         ParseResult parse = _parser.Parse(source);
         if (!parse.Success)
             throw new InvalidOperationException(string.Join(Environment.NewLine, parse.Diagnostics.Select(x => $"{x.Code}: {x.Message}")));
-        return _formatter.Format(parse.Script);
+        return _formatter.Format(parse.Script, source);
     }
 
     public string Format(ScriptNode script) => _formatter.Format(script);
+
+    /// <summary>Formats a script parsed from <paramref name="source"/>, keeping blank lines and verbatim string literals.</summary>
+    public string Format(ScriptNode script, string? source) => _formatter.Format(script, source);
 
     public CheckResult Check(string source, IReadOnlyDictionary<string, Type>? variableTypes = null)
     {
@@ -58,7 +61,7 @@ public sealed class ClassicEngine
         Dictionary<string, Type> variableTypes = state.Variables.Where(x => x.Value is not null).ToDictionary(x => x.Key, x => x.Value!.GetType(), StringComparer.OrdinalIgnoreCase);
         CheckResult check = Check(source, variableTypes);
         if (check.Bound is null)
-            return new(state, check.Parse.Diagnostics.Select(x => new RuntimeDiagnostic(x.Code, x.Message)).ToArray());
+            return new(state, check.Parse.Diagnostics.Select(x => new RuntimeDiagnostic(x.Code, x.Message, x.Span)).ToArray());
         return await _executor.ExecuteAsync(check.Bound, state, cancellationToken).ConfigureAwait(false);
     }
 

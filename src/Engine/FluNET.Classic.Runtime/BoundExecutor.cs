@@ -1,12 +1,14 @@
 using FluNET.Classic.Binding;
 using FluNET.Classic.Core;
+using FluNET.Classic.Syntax;
 using System.Collections;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 
 namespace FluNET.Classic.Runtime;
 
-public sealed record RuntimeDiagnostic(string Code, string Message);
+public sealed record RuntimeDiagnostic(string Code, string Message, TextSpan? Span = null);
 public sealed record RuntimeResult(RuntimeState State, IReadOnlyList<RuntimeDiagnostic> Diagnostics, IReadOnlyList<ExecutionTraceEntry>? Trace = null)
 {
     public bool Success => Diagnostics.Count == 0;
@@ -36,7 +38,7 @@ public sealed class BoundExecutor : IDisposable
         try
         {
             state ??= new RuntimeState();
-            var diagnostics = script.Diagnostics.Select(x => new RuntimeDiagnostic(x.Code, x.Message)).ToList();
+            var diagnostics = script.Diagnostics.Select(x => new RuntimeDiagnostic(x.Code, x.Message, x.Span)).ToList();
             if (diagnostics.Count > 0)
                 return new(state, diagnostics, run.Snapshot());
             foreach (string capability in CollectCapabilities(script).Distinct(StringComparer.OrdinalIgnoreCase))
@@ -50,12 +52,12 @@ public sealed class BoundExecutor : IDisposable
                 foreach (BoundStatement statement in script.Statements)
                     await ExecuteStatement(statement, state, cancellationToken).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) { diagnostics.Add(new("FLU-RUN-020", "Execution was cancelled or timed out.")); }
-            catch (UnauthorizedAccessException ex) { diagnostics.Add(new("FLU-RUN-010", ex.Message)); }
-            catch (InvalidCastException ex) { diagnostics.Add(new("FLU-RUN-030", ex.Message)); }
-            catch (KeyNotFoundException ex) { diagnostics.Add(new("FLU-RUN-031", ex.Message)); }
-            catch (ExecutionFailureException ex) { diagnostics.Add(new(ex.Code, ex.Message)); }
-            catch (Exception ex) { diagnostics.Add(new("FLU-RUN-001", ex.Message)); }
+            catch (OperationCanceledException ex) { diagnostics.Add(new("FLU-RUN-020", "Execution was cancelled or timed out.", FailureSpanOf(ex))); }
+            catch (UnauthorizedAccessException ex) { diagnostics.Add(new("FLU-RUN-010", ex.Message, FailureSpanOf(ex))); }
+            catch (InvalidCastException ex) { diagnostics.Add(new("FLU-RUN-030", ex.Message, FailureSpanOf(ex))); }
+            catch (KeyNotFoundException ex) { diagnostics.Add(new("FLU-RUN-031", ex.Message, FailureSpanOf(ex))); }
+            catch (ExecutionFailureException ex) { diagnostics.Add(new(ex.Code, ex.Message, FailureSpanOf(ex))); }
+            catch (Exception ex) { diagnostics.Add(new("FLU-RUN-001", ex.Message, FailureSpanOf(ex))); }
             await PublishAsync(new ExecutionEvent(NextSequence(), ExecutionEventKind.RunCompleted, Success: diagnostics.Count == 0, Duration: TimeSpan.Zero, Error: diagnostics.FirstOrDefault()?.Message));
             return new(state, diagnostics, run.Snapshot());
         }
@@ -66,34 +68,106 @@ public sealed class BoundExecutor : IDisposable
     }
     private async ValueTask ExecuteStatement(BoundStatement statement, RuntimeState state, CancellationToken ct)
     {
+        try
+        {
+            await ExecuteStatementCore(statement, state, ct).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (MarkFailure(exception, statement.Span))
+        {
+            throw;
+        }
+    }
+    /// <summary>
+    /// Records where a failure happened, on the exception itself. Exception filters run innermost first, so the first
+    /// span recorded is the stage or statement that actually failed. Keeping it with the exception means a failure
+    /// handled by TRY, or one in a cancelled sibling iteration, can never lend its location to another failure.
+    /// </summary>
+    private static bool MarkFailure(Exception exception, TextSpan span)
+    {
+        if (exception is not ReturnSignal && !FailureSpans.TryGetValue(exception, out _))
+            FailureSpans.AddOrUpdate(exception, new StrongBox<TextSpan>(span));
+        return false;
+    }
+    private static readonly ConditionalWeakTable<Exception, StrongBox<TextSpan>> FailureSpans = new();
+    private static TextSpan? FailureSpanOf(Exception exception)
+    {
+        for (Exception? current = exception; current is not null; current = current is AggregateException { InnerExceptions.Count: 1 } aggregate ? aggregate.InnerExceptions[0] : current.InnerException)
+            if (FailureSpans.TryGetValue(current, out StrongBox<TextSpan>? span))
+                return span.Value;
+        return null;
+    }
+    private async ValueTask ExecuteStage(BoundStage stage, RuntimeState state, CancellationToken ct)
+    {
+        try
+        {
+            switch (stage)
+            {
+                case BoundSentence sentence:
+                    await ExecuteSentence(sentence, state, ct).ConfigureAwait(false);
+                    break;
+                case BoundScriptCall scriptCall:
+                    await ExecuteScriptCall(scriptCall, state, ct).ConfigureAwait(false);
+                    break;
+                case BoundRecordCreate recordCreate:
+                    ExecuteRecordCreate(recordCreate, state);
+                    break;
+                case BoundFilter filter:
+                    await ExecuteFilterAsync(filter, state, ct).ConfigureAwait(false);
+                    break;
+                case BoundCheck check:
+                    ExecuteCheck(check, state);
+                    break;
+                case BoundCollection collection:
+                    await ExecuteCollectionAsync(collection, state, ct).ConfigureAwait(false);
+                    break;
+                case BoundCalculate calculate:
+                    Publish(state, calculate.ResultAlias, EvaluateExpression(calculate.Expression, state, null));
+                    break;
+                case BoundCollect collect:
+                    Publish(state, collect.ResultAlias, ExecuteCollect(collect, state));
+                    break;
+            }
+        }
+        catch (Exception exception) when (MarkFailure(exception, stage.Span))
+        {
+            throw;
+        }
+    }
+    private static void Publish(RuntimeState state, string? alias, object? value)
+    {
+        state.PipelineValue = value;
+        if (alias is { Length: > 0 })
+            state.SetVariable(alias, value);
+    }
+    private Array ExecuteCollect(BoundCollect collect, RuntimeState state)
+    {
+        var values = new List<object?>();
+        foreach (BoundCollectItem item in collect.Items)
+        {
+            object? value = Materialize(item.Value, state);
+            if (item.Spread && value is IEnumerable sequence and not string)
+                values.AddRange(sequence.Cast<object?>());
+            else
+                values.Add(value);
+        }
+        return ToCoercedArray(collect.ElementType, values);
+    }
+    private async ValueTask ExecuteStatementCore(BoundStatement statement, RuntimeState state, CancellationToken ct)
+    {
         ct.ThrowIfCancellationRequested();
         switch (statement)
         {
+            case BoundSet set:
+                state.AssignVariable(set.Variable, Materialize(set.Value, state));
+                break;
+            case BoundYield yield:
+                (state.YieldSink ?? throw new InvalidOperationException("YIELD has no enclosing FOR EACH ..., COLLECT INTO loop.")).Add(Materialize(yield.Value, state));
+                break;
             case BoundPipeline pipeline:
                 foreach (BoundStage stage in pipeline.Stages)
                 {
                     ct.ThrowIfCancellationRequested();
-                    switch (stage)
-                    {
-                        case BoundSentence sentence:
-                            await ExecuteSentence(sentence, state, ct).ConfigureAwait(false);
-                            break;
-                        case BoundScriptCall scriptCall:
-                            await ExecuteScriptCall(scriptCall, state, ct).ConfigureAwait(false);
-                            break;
-                        case BoundRecordCreate recordCreate:
-                            ExecuteRecordCreate(recordCreate, state);
-                            break;
-                        case BoundFilter filter:
-                            await ExecuteFilterAsync(filter, state, ct).ConfigureAwait(false);
-                            break;
-                        case BoundCheck check:
-                            ExecuteCheck(check, state);
-                            break;
-                        case BoundCollection collection:
-                            await ExecuteCollectionAsync(collection, state, ct).ConfigureAwait(false);
-                            break;
-                    }
+                    await ExecuteStage(stage, state, ct).ConfigureAwait(false);
                 }
                 break;
             case BoundIf conditional:
@@ -117,24 +191,38 @@ public sealed class BoundExecutor : IDisposable
             case BoundForEach loop:
                 {
                     object? source = Materialize(loop.Source, state);
+                    List<object?>? outerSink = state.YieldSink;
+                    List<object?>? collected = loop.CollectInto is null ? null : new List<object?>();
                     if (loop.Parallelism is not null)
                     {
                         List<object?> items = await MaterializeSequenceAsync(source, "FOR EACH", ct).ConfigureAwait(false);
-                        await ExecuteParallelLoop(loop, state, items, ct).ConfigureAwait(false);
-                        state.PipelineValue = null;
-                        break;
-                    }
-                    if (source is IEnumerable enumerable)
-                    {
-                        foreach (object? item in enumerable)
-                            await ExecuteLoopItem(loop, state, item, ct).ConfigureAwait(false);
-                    }
-                    else if (source is not null && AsyncSequenceAdapter.CanEnumerate(source))
-                    {
-                        await AsyncSequenceAdapter.ForEachAsync(source, item => ExecuteLoopItem(loop, state, item, ct), ct).ConfigureAwait(false);
+                        await ExecuteParallelLoop(loop, state, items, collected ?? outerSink, ct).ConfigureAwait(false);
                     }
                     else
-                        throw new InvalidOperationException("FOR EACH source is not enumerable.");
+                    {
+                        if (collected is not null)
+                            state.YieldSink = collected;
+                        try
+                        {
+                            if (source is IEnumerable enumerable)
+                            {
+                                foreach (object? item in enumerable)
+                                    await ExecuteLoopItem(loop, state, item, ct).ConfigureAwait(false);
+                            }
+                            else if (source is not null && AsyncSequenceAdapter.CanEnumerate(source))
+                            {
+                                await AsyncSequenceAdapter.ForEachAsync(source, item => ExecuteLoopItem(loop, state, item, ct), ct).ConfigureAwait(false);
+                            }
+                            else
+                                throw new InvalidOperationException("FOR EACH source is not enumerable.");
+                        }
+                        finally
+                        {
+                            state.YieldSink = outerSink;
+                        }
+                    }
+                    if (collected is not null)
+                        state.SetVariable(loop.CollectInto!, ToCoercedArray(loop.CollectElementType ?? typeof(object), collected));
                     state.PipelineValue = null;
                     break;
                 }
@@ -204,14 +292,19 @@ public sealed class BoundExecutor : IDisposable
             state.PipelineValue = previousPipeline;
         }
     }
-    private async ValueTask ExecuteParallelLoop(BoundForEach loop, RuntimeState parent, IReadOnlyList<object?> items, CancellationToken ct)
+    /// <summary>
+    /// Runs a PARALLEL loop. When values are being collected each iteration yields into its own bucket, and the
+    /// buckets are appended to <paramref name="sink"/> in source order once every iteration has finished.
+    /// </summary>
+    private async ValueTask ExecuteParallelLoop(BoundForEach loop, RuntimeState parent, IReadOnlyList<object?> items, List<object?>? sink, CancellationToken ct)
     {
         int workers = Math.Clamp(loop.Parallelism!.Value, 1, Math.Max(1, _policy.MaxParallelism));
         using var gate = new SemaphoreSlim(workers, workers);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         CancellationToken iterationToken = stop.Token;
         Exception? firstFailure = null;
-        Task[] tasks = items.Select(async item =>
+        List<object?>[]? buckets = sink is null ? null : items.Select(_ => new List<object?>()).ToArray();
+        Task[] tasks = items.Select(async (item, index) =>
         {
             bool entered = false;
             try
@@ -224,6 +317,7 @@ public sealed class BoundExecutor : IDisposable
                 iteration.PipelineValue = parent.PipelineValue;
                 iteration.SetVariable(loop.Variable, item);
                 iteration.SetVariable("it", item);
+                iteration.YieldSink = buckets?[index];
                 await ExecuteBlock(loop.Body, iteration, iterationToken).ConfigureAwait(false);
             }
             catch (Exception exception)
@@ -249,6 +343,9 @@ public sealed class BoundExecutor : IDisposable
                 throw firstFailure;
             throw;
         }
+        if (buckets is not null)
+            foreach (List<object?> bucket in buckets)
+                sink!.AddRange(bucket);
     }
     private async ValueTask ExecuteBlock(BoundBlock block, RuntimeState state, CancellationToken ct)
     {
@@ -415,7 +512,19 @@ public sealed class BoundExecutor : IDisposable
         }
         return values.FirstOrDefault();
     }
-    private object? Materialize(BoundValue value, RuntimeState state) => value switch { BoundConstantValue constant => constant.Value, BoundVariableValue variable when !variable.IsOutput => state.TryGetVariable(variable.Name, out object? resolved) ? resolved : throw new KeyNotFoundException($"Variable '{variable.Name}' is not defined."), BoundPipelineValue => state.PipelineValue, BoundPropertyValue property => property.Accessor(Materialize(property.Target, state) ?? throw new NullReferenceException($"Cannot access '{property.Property}' on null.")), BoundInterpolatedValue interpolated => string.Concat(interpolated.Parts.Select(x => SensitiveValueFormatter.Format(Materialize(x, state)))), BoundExpressionValue expression => EvaluateExpression(expression.Expression, state, null), BoundConversionValue conversion => ConvertValue(Materialize(conversion.Source, state), conversion), _ => null };
+    private object? Materialize(BoundValue value, RuntimeState state) => value switch { BoundConstantValue constant => constant.Value, BoundVariableValue variable when !variable.IsOutput => state.TryGetVariable(variable.Name, out object? resolved) ? resolved : throw new KeyNotFoundException($"Variable '{variable.Name}' is not defined."), BoundPipelineValue => state.PipelineValue, BoundPropertyValue property => property.Accessor(Materialize(property.Target, state) ?? throw new NullReferenceException($"Cannot access '{property.Property}' on null.")), BoundInterpolatedValue interpolated => string.Concat(interpolated.Parts.Select(x => SensitiveValueFormatter.Format(Materialize(x, state)))), BoundExpressionValue expression => EvaluateExpression(expression.Expression, state, null), BoundConversionValue conversion => ConvertValue(Materialize(conversion.Source, state), conversion), BoundTextResolutionValue resolution => ResolveRuntimeText(resolution, state), _ => null };
+    private object? ResolveRuntimeText(BoundTextResolutionValue resolution, RuntimeState state)
+    {
+        object? raw = Materialize(resolution.Source, state);
+        if (raw is null)
+            return null;
+        string text = raw as string ?? Convert.ToString(raw, CultureInfo.InvariantCulture) ?? string.Empty;
+        ResolutionResult result = resolution.Resolve(text);
+        if (result.Success)
+            return result.Value;
+        string shown = resolution.Source.IsSensitive ? "***" : text;
+        throw new ExecutionFailureException("FLU-RUN-032", $"Value '{shown}' cannot be resolved to {resolution.TargetType.Name}.");
+    }
     private object? ConvertValue(object? value, BoundConversionValue conversion)
     {
         bool converted = conversion.Plan is not null
@@ -472,7 +581,7 @@ public sealed class BoundExecutor : IDisposable
                     source,
                     item => operation.Argument is null ? item : EvaluateExpression(operation.Argument, captured, item),
                     EqualsNormalized),
-                IntrinsicSemanticKind.Sort or IntrinsicSemanticKind.Group => await ExecuteMaterializingCollectionAsync(operation, source, captured, ct).ConfigureAwait(false),
+                IntrinsicSemanticKind.Sort or IntrinsicSemanticKind.Group or IntrinsicSemanticKind.Sum or IntrinsicSemanticKind.Min or IntrinsicSemanticKind.Max or IntrinsicSemanticKind.Average => await ExecuteMaterializingCollectionAsync(operation, source, captured, ct).ConfigureAwait(false),
                 IntrinsicSemanticKind.Custom => throw MissingIntrinsicEvaluator(operation),
                 _ => throw new InvalidOperationException($"Unsupported intrinsic semantic '{operation.Semantic}' for '{operation.Operation}'.")
             };
@@ -500,8 +609,33 @@ public sealed class BoundExecutor : IDisposable
             IntrinsicSemanticKind.Sort => Sort(items, operation, state),
             IntrinsicSemanticKind.Distinct => Distinct(items, operation, state),
             IntrinsicSemanticKind.Group => Group(items, operation, state),
+            IntrinsicSemanticKind.Sum or IntrinsicSemanticKind.Min or IntrinsicSemanticKind.Max or IntrinsicSemanticKind.Average => Aggregate(items, operation, state),
             _ => throw new InvalidOperationException($"Unsupported intrinsic semantic '{operation.Semantic}' for '{operation.Operation}'.")
         };
+    }
+    /// <summary>SUM, MIN, MAX and AVERAGE. Null values are skipped; an empty collection gives 0 (or the type's default for MIN/MAX).</summary>
+    private object? Aggregate(List<object?> items, BoundCollection operation, RuntimeState state)
+    {
+        List<object> values = items.Select(item => operation.Argument is null ? item : EvaluateExpression(operation.Argument, state, item)).Where(x => x is not null).Cast<object>().ToList();
+        Type result = Nullable.GetUnderlyingType(operation.ResultType) ?? operation.ResultType;
+        switch (operation.Semantic)
+        {
+            case IntrinsicSemanticKind.Sum when result == typeof(long):
+                return values.Aggregate(0L, (total, value) => checked(total + Convert.ToInt64(value, CultureInfo.InvariantCulture)));
+            case IntrinsicSemanticKind.Sum:
+                return values.Aggregate(0m, (total, value) => total + Convert.ToDecimal(value, CultureInfo.InvariantCulture));
+            case IntrinsicSemanticKind.Average:
+                return values.Count == 0 ? 0m : values.Aggregate(0m, (total, value) => total + Convert.ToDecimal(value, CultureInfo.InvariantCulture)) / values.Count;
+            default:
+                if (values.Count == 0)
+                    return Default(operation.ResultType);
+                int direction = operation.Semantic == IntrinsicSemanticKind.Max ? 1 : -1;
+                object best = values[0];
+                foreach (object value in values.Skip(1))
+                    if (direction * Compare(value, best) > 0)
+                        best = value;
+                return best;
+        }
     }
     private static InvalidOperationException MissingIntrinsicEvaluator(BoundCollection operation) =>
         new($"Custom intrinsic '{operation.Operation}' ({operation.Descriptor?.StableId ?? "unknown"}) has no registered evaluator.");
@@ -615,6 +749,8 @@ public sealed class BoundExecutor : IDisposable
         object? rightValue = EvaluateExpression(binary.Right, state, item);
         if (binary.Descriptor.Evaluation == OperatorEvaluationKind.Custom)
             return EvaluateCustom(binary.Descriptor, leftValue, rightValue)!;
+        if (binary.Descriptor.Compatibility == OperatorCompatibilityRule.Arithmetic)
+            return EvaluateArithmetic(binary, leftValue, rightValue);
         return EvaluateBinary(binary.Descriptor.Evaluation, leftValue, rightValue);
     }
     private object EvaluateBetweenExpression(BoundBetweenExpression between, RuntimeState state, object? item)
@@ -667,6 +803,109 @@ public sealed class BoundExecutor : IDisposable
             OperatorEvaluationKind.After => Compare(left, right) > 0,
             _ => throw new InvalidOperationException($"No runtime evaluator is defined for '{operation}'.")
         };
+    }
+    /// <summary>Evaluates + - * / % using the result type chosen by the binder.</summary>
+    private object EvaluateArithmetic(BoundBinaryExpression binary, object? left, object? right)
+    {
+        OperatorEvaluationKind operation = binary.Descriptor.Evaluation;
+        Type result = Nullable.GetUnderlyingType(binary.Type) ?? binary.Type;
+        if (result.IsArray)
+        {
+            var values = new List<object?>();
+            if (left is IEnumerable leftItems)
+                values.AddRange(leftItems.Cast<object?>());
+            bool spreadRight = binary.Right.Type != typeof(string) && ClrTypeShape.GetElementType(binary.Right.Type) is not null;
+            if (spreadRight && right is IEnumerable rightItems)
+                values.AddRange(rightItems.Cast<object?>());
+            else if (!spreadRight)
+                values.Add(right);
+            return ToCoercedArray(result.GetElementType()!, values);
+        }
+        if (result == typeof(string))
+            return string.Concat(SensitiveValueFormatter.Format(left), SensitiveValueFormatter.Format(right));
+        if (left is null || right is null)
+            throw new ExecutionFailureException("FLU-RUN-050", $"Operator '{binary.Operator}' cannot be applied to an empty (null) value.");
+        if (result == typeof(object))
+        {
+            if (left is string || right is string)
+            {
+                if (operation == OperatorEvaluationKind.Add)
+                    return string.Concat(SensitiveValueFormatter.Format(left), SensitiveValueFormatter.Format(right));
+                throw new ExecutionFailureException("FLU-RUN-050", $"Operator '{binary.Operator}' cannot be applied to text.");
+            }
+            if (!IsNumber(left) || !IsNumber(right))
+                throw new ExecutionFailureException("FLU-RUN-050", $"Operator '{binary.Operator}' cannot be applied to {left.GetType().Name} and {right.GetType().Name}.");
+            result = typeof(decimal);
+        }
+        try
+        {
+            if (result == typeof(int))
+                return checked(Arithmetic(operation, Convert.ToInt32(left, CultureInfo.InvariantCulture), Convert.ToInt32(right, CultureInfo.InvariantCulture)));
+            if (result == typeof(long))
+                return checked(Arithmetic(operation, Convert.ToInt64(left, CultureInfo.InvariantCulture), Convert.ToInt64(right, CultureInfo.InvariantCulture)));
+            if (result == typeof(decimal))
+                return Arithmetic(operation, Convert.ToDecimal(left, CultureInfo.InvariantCulture), Convert.ToDecimal(right, CultureInfo.InvariantCulture));
+            return (left, right, operation) switch
+            {
+                (DateTime date, TimeSpan duration, OperatorEvaluationKind.Add) => date + duration,
+                (DateTime date, TimeSpan duration, OperatorEvaluationKind.Subtract) => date - duration,
+                (DateTime date, DateTime other, OperatorEvaluationKind.Subtract) => date - other,
+                (DateTimeOffset date, TimeSpan duration, OperatorEvaluationKind.Add) => date + duration,
+                (DateTimeOffset date, TimeSpan duration, OperatorEvaluationKind.Subtract) => date - duration,
+                (DateTimeOffset date, DateTimeOffset other, OperatorEvaluationKind.Subtract) => date - other,
+                (DateOnly date, TimeSpan duration, OperatorEvaluationKind.Add) => AddWholeDays(date, duration, binary.Operator),
+                (DateOnly date, TimeSpan duration, OperatorEvaluationKind.Subtract) => AddWholeDays(date, duration.Negate(), binary.Operator),
+                (DateOnly date, DateOnly other, OperatorEvaluationKind.Subtract) => TimeSpan.FromDays(date.DayNumber - other.DayNumber),
+                (TimeSpan duration, TimeSpan other, OperatorEvaluationKind.Add) => duration + other,
+                (TimeSpan duration, TimeSpan other, OperatorEvaluationKind.Subtract) => duration - other,
+                _ => throw new ExecutionFailureException("FLU-RUN-050", $"Operator '{binary.Operator}' cannot be applied to {left.GetType().Name} and {right.GetType().Name}.")
+            };
+        }
+        catch (DivideByZeroException)
+        {
+            throw new ExecutionFailureException("FLU-RUN-051", $"Division by zero in '{binary.Operator}'.");
+        }
+        catch (OverflowException)
+        {
+            throw new ExecutionFailureException("FLU-RUN-052", $"Arithmetic overflow in '{binary.Operator}'.");
+        }
+    }
+    /// <summary>A DATE has no time of day, so it moves only by whole days.</summary>
+    private static DateOnly AddWholeDays(DateOnly date, TimeSpan duration, string surface)
+    {
+        if (duration.Ticks % TimeSpan.TicksPerDay != 0)
+            throw new ExecutionFailureException("FLU-RUN-050", $"Operator '{surface}' can move a DATE only by whole days, got {duration}; use a DATETIME for times of day.");
+        return date.AddDays(checked((int)(duration.Ticks / TimeSpan.TicksPerDay)));
+    }
+    private static T Arithmetic<T>(OperatorEvaluationKind operation, T left, T right) where T : System.Numerics.INumber<T> => operation switch
+    {
+        OperatorEvaluationKind.Add => checked(left + right),
+        OperatorEvaluationKind.Subtract => checked(left - right),
+        OperatorEvaluationKind.Multiply => checked(left * right),
+        OperatorEvaluationKind.Divide => left / right,
+        OperatorEvaluationKind.Modulo => left % right,
+        _ => throw new InvalidOperationException($"No arithmetic evaluator is defined for '{operation}'.")
+    };
+    /// <summary>Builds a typed array, converting numbers, text and registered conversions to the element type.</summary>
+    private Array ToCoercedArray(Type elementType, IReadOnlyList<object?> values)
+    {
+        Array array = Array.CreateInstance(elementType, values.Count);
+        Type target = Nullable.GetUnderlyingType(elementType) ?? elementType;
+        for (int i = 0; i < values.Count; i++)
+        {
+            object? value = values[i];
+            if (value is not null && !elementType.IsInstanceOfType(value))
+            {
+                if (target == typeof(string))
+                    value = SensitiveValueFormatter.Format(value);
+                else if (IsNumber(value) && Type.GetTypeCode(target) is not TypeCode.Object)
+                    value = Convert.ChangeType(value, target, CultureInfo.InvariantCulture);
+                else if (_conversions.TryConvert(value, elementType, out ConversionResult? converted))
+                    value = converted!.Value;
+            }
+            array.SetValue(value, i);
+        }
+        return array;
     }
     private static bool Contains(object? container, object? value)
     {
@@ -796,6 +1035,14 @@ public sealed class BoundExecutor : IDisposable
                     foreach (string capability in CollectCapabilities(child))
                         yield return capability;
                 break;
+            case BoundSet set:
+                foreach (string capability in CollectValueCapabilities(set.Value))
+                    yield return capability;
+                break;
+            case BoundYield yield:
+                foreach (string capability in CollectValueCapabilities(yield.Value))
+                    yield return capability;
+                break;
             case BoundTry @try:
                 foreach (BoundStatement child in @try.Body.Statements)
                     foreach (string capability in CollectCapabilities(child))
@@ -817,8 +1064,19 @@ public sealed class BoundExecutor : IDisposable
             return CollectExpressionCapabilities(filter.Predicate);
         if (stage is BoundCheck check)
             return CollectExpressionCapabilities(check.Condition);
+        if (stage is BoundCalculate calculate)
+            return CollectExpressionCapabilities(calculate.Expression);
+        if (stage is BoundCollect collect)
+            return collect.Items.SelectMany(x => CollectValueCapabilities(x.Value)).ToArray();
         return Array.Empty<string>();
     }
+    private static IEnumerable<string> CollectValueCapabilities(BoundValue value) => value switch
+    {
+        BoundExpressionValue expression => CollectExpressionCapabilities(expression.Expression),
+        BoundConversionValue conversion => CollectValueCapabilities(conversion.Source),
+        BoundTextResolutionValue resolution => CollectValueCapabilities(resolution.Source),
+        _ => Array.Empty<string>()
+    };
     private static IEnumerable<string> CollectExpressionCapabilities(BoundExpression expression)
     {
         if (expression is BoundPredicateExpression predicate)
@@ -846,6 +1104,10 @@ public sealed class BoundExecutor : IDisposable
                 break;
             case BoundPredicateExpression boundPredicate:
                 foreach (string capability in CollectExpressionCapabilities(boundPredicate.Operand))
+                    yield return capability;
+                break;
+            case BoundValueExpression value:
+                foreach (string capability in CollectValueCapabilities(value.Value))
                     yield return capability;
                 break;
         }

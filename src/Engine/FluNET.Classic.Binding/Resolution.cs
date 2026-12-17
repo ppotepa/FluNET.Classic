@@ -123,6 +123,8 @@ public sealed class ValueResolverRegistry
             return BuiltIn(new FileInfo(source), "builtin:file");
         if (effective == typeof(DirectoryInfo))
             return BuiltIn(new DirectoryInfo(source), "builtin:directory");
+        if (effective == typeof(FileSystemInfo))
+            return BuiltIn(Directory.Exists(source) ? new DirectoryInfo(source) : new FileInfo(source), "builtin:filesystem");
         if (effective == typeof(Uri))
         {
             bool ok = Uri.TryCreate(source, UriKind.RelativeOrAbsolute, out Uri? uri);
@@ -158,6 +160,34 @@ public sealed class ValueResolverRegistry
             catch { }
         }
         return NotFound();
+    }
+
+    /// <summary>
+    /// Returns true when a text value can, in principle, be resolved to <paramref name="targetType"/> by a
+    /// registered resolver or a built-in rule. The binder uses this to accept runtime text (variables,
+    /// interpolations, projections) for typed roles; the actual resolution happens at execution time.
+    /// </summary>
+    public bool CanResolveText(Type targetType)
+    {
+        ArgumentNullException.ThrowIfNull(targetType);
+        Type effective = Nullable.GetUnderlyingType(targetType) ?? targetType;
+        if (effective == typeof(object) || effective == typeof(string))
+            return false;
+        if (_resolvers.ContainsKey(targetType) || _resolvers.ContainsKey(effective))
+            return true;
+        if (effective == typeof(FileInfo) || effective == typeof(DirectoryInfo) || effective == typeof(FileSystemInfo) || effective == typeof(Uri) || effective.IsEnum)
+            return true;
+        if (effective.IsAbstract || effective.IsInterface || effective.IsArray || effective.IsGenericTypeDefinition)
+            return false;
+        const BindingFlags flags = BindingFlags.Public | BindingFlags.Static;
+        if (effective.GetMethod("TryParse", flags, null, new[] { typeof(string), typeof(IFormatProvider), effective.MakeByRefType() }, null) is not null
+            || effective.GetMethod("TryParse", flags, null, new[] { typeof(string), effective.MakeByRefType() }, null) is not null
+            || effective.GetMethod("Parse", flags, null, new[] { typeof(string) }, null) is not null)
+            return true;
+        TypeConverter converter = TypeDescriptor.GetConverter(effective);
+        if (converter.GetType() != typeof(TypeConverter) && converter.CanConvertFrom(typeof(string)))
+            return true;
+        return effective.GetConstructor(new[] { typeof(string) }) is not null;
     }
 
     private ResolutionResult ResolveRegistered(string source, Type targetType, ResolutionContext context)

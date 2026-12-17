@@ -83,7 +83,8 @@ public enum OperatorSemanticKind
     RegexMatch,
     Membership,
     Temporal,
-    Between
+    Between,
+    Arithmetic
 }
 
 public enum OperatorCompatibilityRule
@@ -96,7 +97,8 @@ public enum OperatorCompatibilityRule
     ContainerContainsValue,
     ValueInContainer,
     StringPair,
-    TemporalPair
+    TemporalPair,
+    Arithmetic
 }
 
 public enum OperatorEvaluationKind
@@ -118,7 +120,12 @@ public enum OperatorEvaluationKind
     Membership,
     Before,
     After,
-    Between
+    Between,
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Modulo
 }
 
 public sealed record OperatorDescriptor(
@@ -146,7 +153,8 @@ public enum IntrinsicSyntaxKind
     CollectionBy,
     CollectionAmountFrom,
     CollectionDistinct,
-    CollectionSourceOptional
+    CollectionSourceOptional,
+    CollectionSelectorOptional
 }
 
 public enum IntrinsicExecutionKind
@@ -164,7 +172,11 @@ public enum IntrinsicSemanticKind
     Take,
     Skip,
     Distinct,
-    Count
+    Count,
+    Sum,
+    Min,
+    Max,
+    Average
 }
 
 public sealed record IntrinsicDescriptor(
@@ -192,7 +204,7 @@ public static class StandardLanguageSurface
         get;
     } = new[]
     {
-        "INTO", "THEN", "IF", "WHERE", "ELSE", "FOR", "EACH", "DO", "END", "AS", "TRY", "ON", "FAILURE", "FINALLY", "DEFINE", "TASK", "FUNCTION", "RETURNING", "RETURN", "RECORD", "MAKE"
+        "INTO", "THEN", "IF", "WHERE", "ELSE", "FOR", "EACH", "DO", "END", "AS", "TRY", "ON", "FAILURE", "FINALLY", "DEFINE", "TASK", "FUNCTION", "RETURNING", "RETURN", "RECORD", "MAKE", "CALCULATE", "SET", "COLLECT", "YIELD"
     };
 
     public static IReadOnlySet<string> LiteralWords
@@ -242,7 +254,12 @@ public static class StandardLanguageSurface
         new("operator:gte", ">=", 4, Aliases: new[] { "AT LEAST", "IS AT LEAST" }, Semantic: OperatorSemanticKind.Ordering, Compatibility: OperatorCompatibilityRule.OrderedPair, Evaluation: OperatorEvaluationKind.GreaterThanOrEqual),
         new("operator:lte", "<=", 4, Semantic: OperatorSemanticKind.Ordering, Compatibility: OperatorCompatibilityRule.OrderedPair, Evaluation: OperatorEvaluationKind.LessThanOrEqual),
         new("operator:gt", ">", 4, Aliases: new[] { "GREATER THAN", "IS GREATER THAN" }, Semantic: OperatorSemanticKind.Ordering, Compatibility: OperatorCompatibilityRule.OrderedPair, Evaluation: OperatorEvaluationKind.GreaterThan),
-        new("operator:lt", "<", 4, Semantic: OperatorSemanticKind.Ordering, Compatibility: OperatorCompatibilityRule.OrderedPair, Evaluation: OperatorEvaluationKind.LessThan)
+        new("operator:lt", "<", 4, Semantic: OperatorSemanticKind.Ordering, Compatibility: OperatorCompatibilityRule.OrderedPair, Evaluation: OperatorEvaluationKind.LessThan),
+        new("operator:add", "+", 5, Semantic: OperatorSemanticKind.Arithmetic, Compatibility: OperatorCompatibilityRule.Arithmetic, Evaluation: OperatorEvaluationKind.Add, ResultType: typeof(decimal)),
+        new("operator:subtract", "-", 5, Semantic: OperatorSemanticKind.Arithmetic, Compatibility: OperatorCompatibilityRule.Arithmetic, Evaluation: OperatorEvaluationKind.Subtract, ResultType: typeof(decimal)),
+        new("operator:multiply", "*", 6, Semantic: OperatorSemanticKind.Arithmetic, Compatibility: OperatorCompatibilityRule.Arithmetic, Evaluation: OperatorEvaluationKind.Multiply, ResultType: typeof(decimal)),
+        new("operator:divide", "/", 6, Semantic: OperatorSemanticKind.Arithmetic, Compatibility: OperatorCompatibilityRule.Arithmetic, Evaluation: OperatorEvaluationKind.Divide, ResultType: typeof(decimal)),
+        new("operator:modulo", "%", 6, Aliases: new[] { "MOD" }, Semantic: OperatorSemanticKind.Arithmetic, Compatibility: OperatorCompatibilityRule.Arithmetic, Evaluation: OperatorEvaluationKind.Modulo, ResultType: typeof(decimal))
     };
 
     public static IReadOnlySet<string> ReservedWords

@@ -1,0 +1,80 @@
+# Report building blocks shared by pulse.flu (listed under "sources" in flu.json).
+# Each task prints to the console and appends the same item to the Markdown and HTML report bodies.
+
+DEFINE TASK SECTION, WHAT [title] AS TEXT, RETURNING NONE, DO
+    SAY "".
+    SAY "== [title] ==".
+    SAVE "\n## [title]\n\n" TO {samples/repo-pulse/out/body.md} USING APPEND.
+    SAVE "<h2>[title]</h2>\n" TO {samples/repo-pulse/out/body.html} USING APPEND.
+END TASK.
+
+DEFINE TASK SUBSECTION, WHAT [title] AS TEXT, RETURNING NONE, DO
+    SAY "".
+    SAY "  [title]:".
+    SAVE "\n**[title]**\n\n" TO {samples/repo-pulse/out/body.md} USING APPEND.
+    SAVE "<h3>[title]</h3>\n" TO {samples/repo-pulse/out/body.html} USING APPEND.
+END TASK.
+
+DEFINE TASK METRIC, WHAT [label] AS TEXT, WITH [value] AS TEXT, RETURNING NONE, DO
+    SAY "  [label]: [value]".
+    SAVE "- **[label]:** [value]\n" TO {samples/repo-pulse/out/body.md} USING APPEND.
+    SAVE "<div class='kpi'><div class='kpi-label'>[label]</div><div class='kpi-value'>[value]</div></div>\n" TO {samples/repo-pulse/out/body.html} USING APPEND.
+END TASK.
+
+DEFINE TASK LINE, WHAT [text] AS TEXT, RETURNING NONE, DO
+    SAY "  - [text]".
+    SAVE "- [text]\n" TO {samples/repo-pulse/out/body.md} USING APPEND.
+    SAVE "<div class='line'>[text]</div>\n" TO {samples/repo-pulse/out/body.html} USING APPEND.
+END TASK.
+
+DEFINE TASK TABLE, WHAT [left] AS TEXT, WITH [right] AS TEXT, RETURNING NONE, DO
+    SAVE "\n| [left] | [right] |\n|---|---:|\n" TO {samples/repo-pulse/out/body.md} USING APPEND.
+END TASK.
+
+# A horizontal bar; [percent] is the bar length relative to the largest value in the chart.
+DEFINE TASK BAR, WHAT [label] AS TEXT, WITH [value] AS NUMBER, USING [percent] AS INTEGER, RETURNING NONE, DO
+    SAY "  [label]  [value]".
+    SAVE "| [label] | [value] |\n" TO {samples/repo-pulse/out/body.md} USING APPEND.
+    SAVE "<div class='bar-row'><span class='bar-label'>[label]</span><span class='bar-track'><span class='bar' style='width:[percent]%'></span></span><span class='bar-value'>[value]</span></div>\n" TO {samples/repo-pulse/out/body.html} USING APPEND.
+END TASK.
+
+# Reports one quality gate and returns the finding text, or "" when the gate passed.
+DEFINE TASK VERIFY, WHAT [name] AS TEXT, WITH [detail] AS TEXT, USING [passed] AS BOOLEAN, RETURNING TEXT, DO
+    IF [passed], THEN
+        SAY "  PASS  [name] -- [detail]".
+        SAVE "- PASS **[name]** - [detail]\n" TO {samples/repo-pulse/out/body.md} USING APPEND.
+        SAVE "<div class='check pass'><span class='badge'>PASS</span><b>[name]</b><span class='detail'>[detail]</span></div>\n" TO {samples/repo-pulse/out/body.html} USING APPEND.
+        RETURN "".
+    END IF.
+    SAY "  WARN  [name] -- [detail]".
+    SAVE "- WARN **[name]** - [detail]\n" TO {samples/repo-pulse/out/body.md} USING APPEND.
+    SAVE "<div class='check warn'><span class='badge'>WARN</span><b>[name]</b><span class='detail'>[detail]</span></div>\n" TO {samples/repo-pulse/out/body.html} USING APPEND.
+    RETURN "[name]: [detail]".
+END TASK.
+
+DEFINE FUNCTION FIRSTCELL, WHAT [row] AS TEXT, RETURNING TEXT, DO
+    TRANSFORM [row] USING TRIM INTO [trimmedRow],
+    THEN TRANSFORM USING SPLIT WITH "\t" INTO [cells],
+    THEN TAKE 1 INTO [firstCells],
+    THEN TRANSFORM USING JOIN WITH "" INTO [first].
+    RETURN [first].
+END FUNCTION.
+
+DEFINE FUNCTION SECONDCELL, WHAT [row] AS TEXT, RETURNING TEXT, DO
+    TRANSFORM [row] USING TRIM INTO [trimmedRow],
+    THEN TRANSFORM USING SPLIT WITH "\t" INTO [cells],
+    THEN SKIP 1 INTO [restCells],
+    THEN TRANSFORM USING JOIN WITH " " INTO [second].
+    RETURN [second].
+END FUNCTION.
+
+DEFINE FUNCTION TONE, WHAT [ok] AS BOOLEAN, RETURNING TEXT, DO
+    IF [ok], THEN
+        RETURN "ok".
+    END IF.
+    RETURN "warn".
+END FUNCTION.
+
+DEFINE FUNCTION ASNUMBER, WHAT [value] AS NUMBER, RETURNING NUMBER, DO
+    RETURN [value].
+END FUNCTION.

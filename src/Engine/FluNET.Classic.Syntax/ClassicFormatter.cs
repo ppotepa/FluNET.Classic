@@ -7,13 +7,55 @@ namespace FluNET.Classic.Syntax;
 public sealed class ClassicFormatter
 {
     private readonly LanguageSnapshot? _language;
+    // Source text the formatted script was parsed from; null renders the canonical form only.
+    private readonly string? _source;
 
     public ClassicFormatter()
     {
     }
     public ClassicFormatter(LanguageSnapshot language) => _language = language;
+    private ClassicFormatter(LanguageSnapshot? language, string source)
+    {
+        _language = language;
+        _source = source;
+    }
 
-    public string Format(ScriptNode script) => string.Join(Environment.NewLine, script.Statements.Select(FormatStatement));
+    /// <summary>Renders the canonical form: no blank lines, string literals re-escaped.</summary>
+    public string Format(ScriptNode script) => FormatStatements(script.Statements);
+
+    /// <summary>
+    /// Renders <paramref name="script"/>, which must have been parsed from <paramref name="source"/>.
+    /// Single blank lines between statements and the verbatim text of string literals are kept.
+    /// </summary>
+    public string Format(ScriptNode script, string? source) => source is null ? Format(script) : new ClassicFormatter(_language, source).Format(script);
+    private string FormatStatements(IReadOnlyList<StatementNode> statements)
+    {
+        var sb = new StringBuilder();
+        for (int i = 0; i < statements.Count; i++)
+        {
+            if (i > 0)
+            {
+                sb.Append(Environment.NewLine);
+                if (HasBlankLineBetween(statements[i - 1], statements[i]))
+                    sb.Append(Environment.NewLine);
+            }
+            sb.Append(FormatStatement(statements[i]));
+        }
+        return sb.ToString();
+    }
+    // A blank line counts only in the whitespace that directly precedes the next statement, so runs collapse to one.
+    private bool HasBlankLineBetween(StatementNode previous, StatementNode next)
+    {
+        if (_source is null || previous.Span.End > next.Span.Start || next.Span.Start > _source.Length)
+            return false;
+        int newLines = 0;
+        for (int i = next.Span.Start - 1; i >= previous.Span.End && char.IsWhiteSpace(_source[i]); i--)
+        {
+            if (_source[i] == '\n' && ++newLines == 2)
+                return true;
+        }
+        return false;
+    }
     private string FormatStatement(StatementNode statement) => statement switch
     {
         PipelineNode pipeline => FormatPipeline(pipeline) + ".",
@@ -24,6 +66,8 @@ public sealed class ClassicFormatter
         RecordDefinitionNode record => FormatRecordDefinition(record),
         ReturnNode @return => _language is null ? "RETURN." : $"RETURN{(@return.Value is null ? string.Empty : " " + FormatExpression(@return.Value))}.",
         CommentStatementNode comment => $"# {comment.Text}".TrimEnd(),
+        SetNode set => $"SET [{set.Variable}] TO {FormatExpression(set.Value)}.",
+        YieldNode yield => $"YIELD {FormatExpression(yield.Value)}.",
         _ => string.Empty
     };
     private string FormatPipeline(PipelineNode pipeline)
@@ -35,7 +79,18 @@ public sealed class ClassicFormatter
             sb.Append(",").AppendLine().Append("THEN ").Append(FormatStage(stage));
         return sb.ToString();
     }
-    private string FormatStage(PipelineStageNode stage) => stage switch { SentenceNode sentence => FormatSentence(sentence), FilterStageNode filter => FormatFilter(filter), CheckStageNode check => FormatCheck(check), CollectionStageNode collection => FormatCollection(collection), _ => string.Empty };
+    private string FormatStage(PipelineStageNode stage) => stage switch { SentenceNode sentence => FormatSentence(sentence), FilterStageNode filter => FormatFilter(filter), CheckStageNode check => FormatCheck(check), CollectionStageNode collection => FormatCollection(collection), CalculateStageNode calculate => FormatCalculate(calculate), CollectStageNode collect => FormatCollect(collect), _ => string.Empty };
+    private string FormatCalculate(CalculateStageNode node) => $"CALCULATE {FormatExpression(node.Expression)}{Alias(node.ResultAlias)}";
+    private string FormatCollect(CollectStageNode node)
+    {
+        var sb = new StringBuilder("COLLECT");
+        if (node.Values.Count > 0)
+            sb.Append(' ').Append(string.Join(", ", node.Values.Select(x => FormatExpression(x))));
+        if (node.ElementTypeName is not null)
+            sb.Append(" AS ").Append(node.ElementTypeName.ToUpperInvariant());
+        return sb.Append(Alias(node.ResultAlias)).ToString();
+    }
+    private static string Alias(string? alias) => string.IsNullOrWhiteSpace(alias) ? string.Empty : $" INTO [{alias}]";
     private string FormatSentence(SentenceNode sentence)
     {
         string verb = _language is not null && _language.TryGetVerb(sentence.Verb, out VerbDescriptor descriptor)
@@ -100,6 +155,7 @@ public sealed class ClassicFormatter
                     sb.Append(" FROM ").Append(FormatExpression(node.Source));
                 break;
             case IntrinsicSyntaxKind.CollectionDistinct:
+            case IntrinsicSyntaxKind.CollectionSelectorOptional:
                 if (node.Source is not null)
                     sb.Append(' ').Append(FormatExpression(node.Source));
                 if (node.Argument is not null)
@@ -141,6 +197,8 @@ public sealed class ClassicFormatter
         var sb = new StringBuilder("FOR EACH [").Append(loop.Variable).Append("] IN ").Append(FormatExpression(loop.Source));
         if (loop.Parallelism is { } parallelism)
             sb.Append(", PARALLEL ").Append(parallelism);
+        if (loop.CollectInto is not null)
+            sb.Append(", COLLECT INTO [").Append(loop.CollectInto).Append(']');
         sb.AppendLine(", DO");
         sb.Append(Indent(FormatBlock(loop.Body))).AppendLine();
         return sb.Append("END FOR.").ToString();
@@ -173,17 +231,59 @@ public sealed class ClassicFormatter
         return sb.Append("END ").Append(definition.Kind.ToString().ToUpperInvariant()).Append('.').ToString();
     }
     private string FormatRecordDefinition(RecordDefinitionNode record) => $"DEFINE RECORD {record.Name.ToUpperInvariant()}{string.Concat(record.Fields.Select(field => $", {field.Name.ToUpperInvariant()} AS {field.TypeName.ToUpperInvariant()}"))}.";
-    private string FormatBlock(BlockNode block) => string.Join(Environment.NewLine, block.Statements.Select(FormatStatement));
+    private string FormatBlock(BlockNode block) => FormatStatements(block.Statements);
     private string FormatStrategy(ExpressionNode expression) => expression is IdentifierExpression identifier ? identifier.Name.ToUpperInvariant() : FormatExpression(expression);
-    private static string Indent(string text) => string.Join(Environment.NewLine, text.Split(new[] { Environment.NewLine }, StringSplitOptions.None).Select(x => "    " + x));
-    private string FormatExpression(ExpressionNode expression, int parentPrecedence = 0) => expression switch { LiteralExpression literal => FormatLiteral(literal.Value), VariableExpression variable => $"[{variable.Name}]", PropertyExpression property => FormatProperty(property), ReferenceExpression reference => $"{{{reference.Value}}}", IdentifierExpression identifier => identifier.Name, InterpolatedStringExpression interpolated => FormatInterpolated(interpolated), PredicateExpression predicate => FormatPredicate(predicate, parentPrecedence), UnaryExpression unary => FormatUnary(unary, parentPrecedence), BinaryExpression binary => FormatBinary(binary, parentPrecedence), BetweenExpression between => FormatBetween(between, parentPrecedence), _ => string.Empty };
+    // Indents each line except empty lines and continuation lines of a multi-line string literal, whose text must stay verbatim.
+    private string Indent(string text)
+    {
+        TextSpan[] multiLineStrings = _source is null
+            ? Array.Empty<TextSpan>()
+            : new ClassicLexer().Lex(text).Where(x => x.Kind == TokenKind.String && x.Text.Contains('\n')).Select(x => x.Span).ToArray();
+        var sb = new StringBuilder(text.Length + 64);
+        int lineStart = 0;
+        while (true)
+        {
+            int newLine = text.IndexOf('\n', lineStart);
+            int lineEnd = newLine < 0 ? text.Length : newLine + 1;
+            bool insideString = multiLineStrings.Any(x => x.Start < lineStart && lineStart < x.End);
+            bool empty = text.AsSpan(lineStart, lineEnd - lineStart).TrimEnd("\r\n").IsEmpty;
+            if (!insideString && !empty)
+                sb.Append("    ");
+            sb.Append(text, lineStart, lineEnd - lineStart);
+            if (newLine < 0)
+                return sb.ToString();
+            lineStart = lineEnd;
+        }
+    }
+    private string FormatExpression(ExpressionNode expression, int parentPrecedence = 0) => expression switch { LiteralExpression { Value: string } literal => FormatString(literal), LiteralExpression literal => FormatLiteral(literal.Value), VariableExpression variable => $"[{variable.Name}]", PropertyExpression property => FormatProperty(property), ReferenceExpression reference => FormatReference(reference), InterpolatedReferenceExpression reference => FormatReference(reference), IdentifierExpression identifier => identifier.Name, InterpolatedStringExpression interpolated => FormatString(interpolated), PredicateExpression predicate => FormatPredicate(predicate, parentPrecedence), UnaryExpression unary => FormatUnary(unary, parentPrecedence), BinaryExpression binary => FormatBinary(binary, parentPrecedence), BetweenExpression between => FormatBetween(between, parentPrecedence), _ => string.Empty };
     private string FormatBinary(BinaryExpression binary, int parentPrecedence)
     {
         OperatorDescriptor? descriptor = ResolveOperator(binary.Operator);
         int precedence = descriptor?.Precedence ?? 0;
         string surface = descriptor?.Name ?? binary.Operator.ToUpperInvariant();
-        string text = $"{FormatExpression(binary.Left, precedence)} {surface} {FormatExpression(binary.Right, precedence)}";
+        // A right operand at the same level only appears when the source grouped it, as in [a] - ([b] - [c]).
+        int rightPrecedence = descriptor?.Associativity == OperatorAssociativity.Right ? precedence : precedence + 1;
+        string text = $"{FormatExpression(binary.Left, precedence)} {surface} {FormatExpression(binary.Right, rightPrecedence)}";
         return precedence < parentPrecedence ? $"({text})" : text;
+    }
+    /// <summary>
+    /// With source text a reference is emitted exactly as written; the canonical form escapes every literal bracket
+    /// so that no literal text can be read back as a [variable].
+    /// </summary>
+    private string FormatReference(ExpressionNode reference)
+    {
+        TextSpan span = reference.Span;
+        if (_source is not null && span.Length >= 2 && span.End <= _source.Length && _source[span.Start] == '{' && _source[span.End - 1] == '}')
+            return _source.Substring(span.Start, span.Length);
+        if (reference is ReferenceExpression plain)
+            return "{" + EscapeBrackets(plain.Value) + "}";
+        return "{" + string.Concat(((InterpolatedReferenceExpression)reference).Parts.Select(part => part switch
+        {
+            LiteralExpression literal => EscapeBrackets(literal.Value?.ToString() ?? string.Empty),
+            VariableExpression variable => $"[{variable.Name}]",
+            PropertyExpression property => FormatProperty(property),
+            _ => FormatExpression(part)
+        })) + "}";
     }
     private string FormatBetween(BetweenExpression between, int parentPrecedence)
     {
@@ -226,15 +326,25 @@ public sealed class ClassicFormatter
         }
         return $"{FormatExpression(current)}.{string.Join(".", parts)}";
     }
-    private string FormatInterpolated(InterpolatedStringExpression interpolated)
+    /// <summary>
+    /// The single rendering path for string literals (plain or interpolated). With source text, a node whose span
+    /// covers a quoted string token is emitted exactly as written (quotes, escapes and real newlines included);
+    /// otherwise the canonical double-quoted, escaped form is produced.
+    /// </summary>
+    private string FormatString(ExpressionNode node)
     {
+        TextSpan span = node.Span;
+        if (_source is not null && span.Length >= 2 && span.End <= _source.Length
+            && _source[span.Start] is '"' or '\'' && _source[span.End - 1] == _source[span.Start])
+            return _source.Substring(span.Start, span.Length);
+        IReadOnlyList<ExpressionNode> parts = node is InterpolatedStringExpression interpolated ? interpolated.Parts : new[] { node };
         var sb = new StringBuilder("\"");
-        foreach (ExpressionNode part in interpolated.Parts)
+        foreach (ExpressionNode part in parts)
         {
             switch (part)
             {
                 case LiteralExpression literal:
-                    sb.Append(Escape(literal.Value?.ToString() ?? string.Empty));
+                    sb.Append(EscapeBrackets(Escape(literal.Value?.ToString() ?? string.Empty)));
                     break;
                 case VariableExpression variable:
                     sb.Append('[').Append(variable.Name).Append(']');
@@ -267,6 +377,8 @@ public sealed class ClassicFormatter
             return descriptor;
         return null;
     }
-    private static string FormatLiteral(object? value) => value switch { null => "null", bool boolean => boolean ? "true" : "false", string text => $"\"{Escape(text)}\"", IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture) ?? string.Empty, _ => value.ToString() ?? string.Empty };
+    private static string FormatLiteral(object? value) => value switch { null => "null", bool boolean => boolean ? "true" : "false", IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture) ?? string.Empty, _ => value.ToString() ?? string.Empty };
+    /// <summary>Escapes every literal bracket, so literal text next to an interpolation (as in "\[[x]\]") cannot be read back as one.</summary>
+    private static string EscapeBrackets(string text) => text.Replace("[", "\\[", StringComparison.Ordinal).Replace("]", "\\]", StringComparison.Ordinal);
     private static string Escape(string text) => text.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\"", "\\\"", StringComparison.Ordinal).Replace("\n", "\\n", StringComparison.Ordinal).Replace("\r", "\\r", StringComparison.Ordinal).Replace("\t", "\\t", StringComparison.Ordinal);
 }

@@ -1,0 +1,22 @@
+{
+  "entry": "pulse.flu",
+  "sources": [
+    "lib/report.flu"
+  ],
+  "modules": {
+    "standard": "1.0.0"
+  },
+  "capabilities": [
+    "filesystem.read",
+    "filesystem.write",
+    "process.execute",
+    "network",
+    "network.http",
+    "os.system.read",
+    "os.environment.read"
+  ],
+  "execution": {
+    "timeout": "00:03:00",
+    "parallelism": 4
+  }
+}

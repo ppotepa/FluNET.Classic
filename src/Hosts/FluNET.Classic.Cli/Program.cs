@@ -1,6 +1,8 @@
+using FluNET.Classic.Binding;
 using FluNET.Classic.Core;
 using FluNET.Classic.Hosting;
 using FluNET.Classic.Runtime;
+using FluNET.Classic.Syntax;
 using Microsoft.Extensions.DependencyInjection;
 using System.Text.Json;
 
@@ -34,7 +36,16 @@ for (int i = 0; i < original.Count; i++)
 if (arguments.Count == 0) return Usage();
 string command = arguments[0].ToLowerInvariant();
 string[] rest = arguments.Skip(1).ToArray();
-FluNetProject? project = TryLoadProject(command, rest);
+FluNetProject? project;
+try
+{
+    project = TryLoadProject(command, rest);
+}
+catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException)
+{
+    Console.Error.WriteLine($"fluc: {exception.Message}");
+    return 2;
+}
 if (project is not null) foreach (string capability in project.Manifest.Capabilities) allowed.Add(capability);
 
 var options = new FluNetOptions
@@ -62,32 +73,38 @@ switch (command)
 {
     case "run":
         {
-            string source = await ReadSource(rest, project);
-            RuntimeResult result = await engine.RunAsync(source);
-            foreach (RuntimeDiagnostic diagnostic in result.Diagnostics)
-                Console.Error.WriteLine($"{diagnostic.Code}: {diagnostic.Message}");
-            if (result.Success && result.Result is not null)
-                Console.WriteLine(Format(result.Result));
-            return result.Success ? 0 : 1;
+            SourceComposition sources = await ReadSources(rest, project);
+            RuntimeResult result = await engine.RunAsync(sources.Text);
+            if (!result.Success)
+            {
+                // Re-check on failure so static diagnostics keep their candidate details; the check is deterministic,
+                // so it fails exactly when the run stopped before execution.
+                CheckResult check = engine.Check(sources.Text);
+                WriteErrors(check.Success
+                    ? result.Diagnostics.SelectMany(diagnostic => FluNetDiagnosticFormatter.Format(sources, diagnostic))
+                    : FluNetDiagnosticFormatter.Format(sources, check));
+                return 1;
+            }
+            BoundScript? bound = sources.Origin == SourceOrigin.Inline && result.Result is not null ? engine.Check(sources.Text).Bound : null;
+            if (FluNetRunOutput.ShouldEchoResult(sources.Origin, result.Result, bound))
+                Console.WriteLine(Format(result.Result!));
+            return 0;
         }
     case "check":
         {
-            var result = engine.Check(await ReadSource(rest, project));
-            foreach (var diagnostic in result.Parse.Diagnostics)
-                Console.Error.WriteLine($"{diagnostic.Code}: {diagnostic.Message}");
-            foreach (var diagnostic in result.Bound?.Diagnostics ?? Array.Empty<FluNET.Classic.Binding.BindingDiagnostic>())
-                Console.Error.WriteLine($"{diagnostic.Code}: {diagnostic.Message}");
+            SourceComposition sources = await ReadSources(rest, project);
+            CheckResult result = engine.Check(sources.Text);
+            WriteErrors(FluNetDiagnosticFormatter.Format(sources, result));
             Console.WriteLine(result.Success ? "OK" : "FAILED");
             return result.Success ? 0 : 1;
         }
     case "format":
-        Console.WriteLine(engine.Format(await ReadSource(rest, project)));
-        return 0;
+        return FormatSources(engine, await ReadSources(rest, project), project);
     case "plan":
-        Console.WriteLine(JsonSerializer.Serialize(engine.Plan(await ReadSource(rest, project)), json));
+        Console.WriteLine(JsonSerializer.Serialize(engine.Plan((await ReadSources(rest, project)).Text), json));
         return 0;
     case "explain":
-        Console.WriteLine(engine.Explain(await ReadSource(rest, project)));
+        Console.WriteLine(engine.Explain((await ReadSources(rest, project)).Text));
         return 0;
     case "verbs":
         foreach (VerbDescriptor verb in language.Verbs)
@@ -113,15 +130,50 @@ switch (command)
         return Usage();
 }
 
-static async Task<string> ReadSource(string[] values, FluNetProject? project)
+static async Task<SourceComposition> ReadSources(string[] values, FluNetProject? project)
 {
     if (project is not null)
-        return await File.ReadAllTextAsync(project.EntryFile);
+        return SourceComposition.FromProject(project, Directory.GetCurrentDirectory());
     if (values.Length == 0)
-        return await Console.In.ReadToEndAsync();
+        return SourceComposition.FromText(await Console.In.ReadToEndAsync());
     if (values.Length == 1 && File.Exists(values[0]))
-        return await File.ReadAllTextAsync(values[0]);
-    return string.Join(' ', values);
+        return SourceComposition.FromFile(values[0]);
+    return SourceComposition.FromText(string.Join(' ', values));
+}
+
+// Formats each document on its own; a multi-file project gets a "# file:" header per document, which keeps the
+// combined output a valid program because headers are comments.
+static int FormatSources(ClassicEngine engine, SourceComposition sources, FluNetProject? project)
+{
+    bool headers = project is not null && sources.Segments.Count > 1;
+    int exitCode = 0;
+    for (int i = 0; i < sources.Segments.Count; i++)
+    {
+        SourceDocument document = sources.Segments[i].Document;
+        ParseResult parse = engine.Parse(document.Text);
+        if (!parse.Success)
+        {
+            SourceComposition single = SourceComposition.Create(sources.Origin, [document]);
+            WriteErrors(parse.Diagnostics.SelectMany(diagnostic => FluNetDiagnosticFormatter.Format(single, diagnostic)));
+            exitCode = 1;
+            continue;
+        }
+        if (headers)
+        {
+            if (i > 0)
+                Console.WriteLine();
+            Console.WriteLine($"# file: {Path.GetRelativePath(project!.RootDirectory, document.FilePath!).Replace('\\', '/')}");
+        }
+        // Passing the source keeps blank lines and the verbatim text of string literals.
+        Console.WriteLine(engine.Format(parse.Script, document.Text));
+    }
+    return exitCode;
+}
+
+static void WriteErrors(IEnumerable<string> lines)
+{
+    foreach (string line in lines)
+        Console.Error.WriteLine(line);
 }
 
 static FluNetProject? TryLoadProject(string command, string[] values)

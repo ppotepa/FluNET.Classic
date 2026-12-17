@@ -38,7 +38,12 @@ public sealed class LoadJson : Load<JsonNode, FileInfo>
 public sealed class SaveJson : Save<JsonNode, FileInfo>
 {
     public SaveJson([What] JsonNode what, [To] FileInfo to) : base(what, to) { }
-    protected override ValueTask SaveAsync(JsonNode what, FileInfo to, CancellationToken cancellationToken) => new(File.WriteAllTextAsync(to.FullName, what.ToJsonString(), cancellationToken));
+    protected override async ValueTask SaveAsync(JsonNode what, FileInfo to, CancellationToken cancellationToken)
+    {
+        string text = what.ToJsonString();
+        using (await FileWriteLock.AcquireAsync(to.FullName, cancellationToken).ConfigureAwait(false))
+            await File.WriteAllTextAsync(to.FullName, text, cancellationToken).ConfigureAwait(false);
+    }
 }
 
 [Verb("PARSE")]

@@ -1,6 +1,7 @@
 namespace FluNET.Classic.Core;
 
-public sealed record FluRecordField(string Name, Type Type);
+/// <summary>A record field. <paramref name="RecordType"/> names the declared record when the field holds another record.</summary>
+public sealed record FluRecordField(string Name, Type Type, string? RecordType = null);
 
 public sealed class FluRecordSchema
 {

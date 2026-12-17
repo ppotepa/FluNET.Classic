@@ -1,0 +1,357 @@
+# repo-pulse: a health dashboard for this repository.
+# The report tasks (SECTION, METRIC, LINE, BAR, VERIFY, ...) live in lib/report.flu, listed under "sources" in flu.json.
+
+DEFINE RECORD SNAPSHOT, BRANCH AS TEXT, HEAD AS TEXT, COMMITS AS INTEGER, VERSION AS TEXT.
+DEFINE RECORD DAY, DATE AS TEXT, COMMITS AS INTEGER.
+DEFINE RECORD SCRIPTSTAT, NAME AS TEXT, LINES AS INTEGER.
+
+LOAD JSON FROM {samples/repo-pulse/pulse.config.json} INTO [config].
+GET TEXT FROM [config] AT "title" INTO [title].
+GET TEXT FROM [config] AT "runTests" INTO [runTests].
+GET TEXT FROM [config] AT "checkOnline" INTO [checkOnline].
+GET TEXT FROM [config] AT "targetChannel" INTO [targetChannel].
+GET TEXT FROM [config] AT "recommendedChannel" INTO [recommendedChannel].
+GET TEXT FROM [config] AT "failOnWarnings" INTO [failOnWarnings].
+GET TEXT FROM [config] AT "largeFileBytes" INTO [largeFileText].
+# A typed parameter converts the text when the function is called.
+ASNUMBER [largeFileText] INTO [largeFileLimit].
+
+GET NOW INTO [now].
+FORMAT [now] USING "yyyy-MM-dd HH:mm" INTO [stamp].
+GET OS INTO [os].
+GET DESCRIPTION FROM [os] INTO [osName].
+GET ARCHITECTURE FROM [os] INTO [arch].
+GET FRAMEWORK FROM [os] INTO [hostRuntime].
+GET USER INTO [user], THEN GET USERNAME INTO [userName].
+
+CALCULATE "samples/repo-pulse/out" INTO [out].
+CREATE DIRECTORY AT [out].
+SAVE "" TO {[out]/body.md} USING OVERWRITE.
+SAVE "" TO {[out]/body.html} USING OVERWRITE.
+
+# Every quality gate adds its finding here; passing gates add "".
+COLLECT AS TEXT INTO [findings].
+
+SAY "[title]".
+SAY "generated [stamp] by [userName] on [osName] ([arch])".
+
+SECTION "Toolchain".
+CREATE PROCESS FROM "dotnet" WITH "--version" INTO [sdkSpec], THEN RUN [sdkSpec] INTO [sdkRun].
+REQUIRE [sdkRun] IS OK.
+TRANSFORM [sdkRun.StdOut] USING TRIM INTO [sdkVersion].
+CREATE PROCESS FROM "git" WITH "--version" INTO [gitSpec], THEN RUN [gitSpec] INTO [gitRun].
+REQUIRE [gitRun] IS OK.
+TRANSFORM [gitRun.StdOut] USING TRIM INTO [gitVersion].
+METRIC ".NET SDK" WITH [sdkVersion].
+METRIC "Host runtime" WITH [hostRuntime].
+METRIC "Git" WITH [gitVersion].
+METRIC "Machine" WITH "[osName] / [arch]".
+
+SECTION "Repository".
+CREATE PROCESS FROM "git" WITH "rev-parse", "--abbrev-ref", "HEAD" INTO [branchSpec], THEN RUN [branchSpec] INTO [branchRun].
+TRANSFORM [branchRun.StdOut] USING TRIM INTO [branch].
+CREATE PROCESS FROM "git" WITH "log", "-1", "--format=%h" INTO [headSpec], THEN RUN [headSpec] INTO [headRun].
+TRANSFORM [headRun.StdOut] USING TRIM INTO [head].
+CREATE PROCESS FROM "git" WITH "log", "-1", "--format=%s" INTO [subjectSpec], THEN RUN [subjectSpec] INTO [subjectRun].
+TRANSFORM [subjectRun.StdOut] USING TRIM INTO [headSubject].
+CREATE PROCESS FROM "git" WITH "rev-list", "--count", "HEAD" INTO [countSpec], THEN RUN [countSpec] INTO [countRun].
+TRANSFORM [countRun.StdOut] USING TRIM INTO [commitText].
+CREATE PROCESS FROM "git" WITH "log", "--max-parents=0", "--format=%as", "HEAD" INTO [firstSpec], THEN RUN [firstSpec] INTO [firstRun].
+TRANSFORM [firstRun.StdOut] USING TRIM INTO [firstDay].
+CREATE PROCESS FROM "git" WITH "log", "-1", "--format=%as" INTO [lastSpec], THEN RUN [lastSpec] INTO [lastRun].
+TRANSFORM [lastRun.StdOut] USING TRIM INTO [lastDay].
+CREATE PROCESS FROM "git" WITH "shortlog", "-sn", "HEAD" INTO [authorSpec], THEN RUN [authorSpec] INTO [authorRun].
+TRANSFORM [authorRun.StdOut] USING TRIM INTO [authorText],
+THEN TRANSFORM USING SPLIT WITH "\n" INTO [authorRows].
+COUNT [authorRows] INTO [authorCount].
+CREATE PROCESS FROM "git" WITH "grep", "-h", "<VersionPrefix>", "--", "Directory.Build.props" INTO [prefixSpec], THEN RUN [prefixSpec] INTO [prefixRun].
+TRANSFORM [prefixRun.StdOut] USING REPLACE WITH "<VersionPrefix> => " INTO [prefixA],
+THEN TRANSFORM USING REPLACE WITH "</VersionPrefix> => " INTO [prefixB],
+THEN TRANSFORM USING TRIM INTO [versionPrefix].
+CREATE PROCESS FROM "git" WITH "grep", "-h", "<VersionSuffix>", "--", "Directory.Build.props" INTO [suffixSpec], THEN RUN [suffixSpec] INTO [suffixRun].
+TRANSFORM [suffixRun.StdOut] USING REPLACE WITH "<VersionSuffix> => " INTO [suffixA],
+THEN TRANSFORM USING REPLACE WITH "</VersionSuffix> => " INTO [suffixB],
+THEN TRANSFORM USING TRIM INTO [versionSuffix].
+
+# Record fields are typed: COMMITS is an INTEGER parsed from git's text output.
+MAKE SNAPSHOT WITH [branch], [head], [commitText], [versionPrefix] + "-" + [versionSuffix] INTO [snapshot].
+METRIC "Branch" WITH [snapshot.BRANCH].
+METRIC "HEAD" WITH [snapshot.HEAD].
+METRIC "Commits" WITH "[snapshot.COMMITS]".
+METRIC "Package version" WITH [snapshot.VERSION].
+METRIC "History" WITH "[firstDay] .. [lastDay]".
+METRIC "Contributors" WITH "[authorCount]".
+LINE "Latest commit: [head] [headSubject]".
+
+SECTION "Activity".
+CREATE PROCESS FROM "git" WITH "rev-list", "--count", "--since=7.days.ago", "HEAD" INTO [week7Spec], THEN RUN [week7Spec] INTO [week7Run].
+TRANSFORM [week7Run.StdOut] USING TRIM INTO [commits7].
+CREATE PROCESS FROM "git" WITH "rev-list", "--count", "--since=30.days.ago", "HEAD" INTO [day30Spec], THEN RUN [day30Spec] INTO [day30Run].
+TRANSFORM [day30Run.StdOut] USING TRIM INTO [commits30].
+CREATE PROCESS FROM "git" WITH "rev-list", "--count", "--since=180.days.ago", "HEAD" INTO [day180Spec], THEN RUN [day180Spec] INTO [day180Run].
+TRANSFORM [day180Run.StdOut] USING TRIM INTO [commits180].
+CREATE PROCESS FROM "git" WITH "shortlog", "-sn", "--group=format:%as", "HEAD" INTO [daysSpec], THEN RUN [daysSpec] INTO [daysRun].
+TRANSFORM [daysRun.StdOut] USING TRIM INTO [daysText],
+THEN TRANSFORM USING SPLIT WITH "\n" INTO [dayRows].
+
+# One DAY record per active day, then aggregates over the typed COMMITS field.
+FOR EACH [dayRow] IN [dayRows], COLLECT INTO [days], DO
+    FIRSTCELL [dayRow] INTO [dayCommits].
+    SECONDCELL [dayRow] INTO [dayDate].
+    MAKE DAY WITH [dayDate], [dayCommits] INTO [day].
+    YIELD [day].
+END FOR.
+COUNT [days] INTO [activeDays].
+MAX [days] BY COMMITS INTO [peak].
+SUM [days] BY COMMITS INTO [dayCommitTotal].
+# One decimal place with whole-number arithmetic: (10 * total - remainder) / days / 10.
+CALCULATE [dayCommitTotal] * 10 INTO [tenfold].
+CALCULATE ([tenfold] - [tenfold] % [activeDays]) / [activeDays] / 10 INTO [averageRounded].
+METRIC "Last 7 days" WITH [commits7].
+METRIC "Last 30 days" WITH [commits30].
+METRIC "Last 180 days" WITH [commits180].
+METRIC "Active days" WITH "[activeDays]".
+METRIC "Commits per active day" WITH "[averageRounded] (peak [peak])".
+
+SUBSECTION "Busiest days".
+TABLE "Day" WITH "Commits".
+SORT [days] BY COMMITS USING DESCENDING INTO [byCommits],
+THEN TAKE 8 INTO [busiest].
+FOR EACH [day] IN [busiest], DO
+    BAR [day.DATE] WITH [day.COMMITS] USING [day.COMMITS] * 100 / [peak].
+END FOR.
+
+SECTION "Codebase".
+LIST FILES IN {src} USING RECURSIVE WITH "*.cs" INTO [srcAll].
+FILTER [srcAll] WHERE NOT (FullName MATCHES "(\\\\|/)(bin|obj)(\\\\|/)") INTO [sources].
+LIST FILES IN {tests} USING RECURSIVE WITH "*.cs" INTO [testAll].
+FILTER [testAll] WHERE NOT (FullName MATCHES "(\\\\|/)(bin|obj)(\\\\|/)") INTO [testSources].
+LIST FILES IN {src} USING RECURSIVE WITH "*.csproj" INTO [projects].
+LIST FILES IN {docs} USING RECURSIVE WITH "*.md" INTO [docPages].
+LIST FILES IN {demo} WITH "*.flu" INTO [demoScripts].
+COUNT [sources] INTO [sourceCount].
+COUNT [testSources] INTO [testCount].
+COUNT [projects] INTO [projectCount].
+COUNT [docPages] INTO [docCount].
+COUNT [demoScripts] INTO [demoCount].
+SUM [sources] BY Length INTO [sourceBytes].
+CALCULATE [sourceBytes] % 1024 INTO [spareBytes].
+CALCULATE ([sourceBytes] - [spareBytes]) / 1024 INTO [sourceKb].
+METRIC "Projects" WITH "[projectCount]".
+METRIC "Source files" WITH "[sourceCount] ([sourceKb] KB)".
+METRIC "Test files" WITH "[testCount]".
+METRIC "Doc pages" WITH "[docCount]".
+METRIC "Demo scripts" WITH "[demoCount]".
+
+SUBSECTION "C# files per area".
+TABLE "Area" WITH "C# files".
+GROUP [sources] BY Directory.Parent.Name INTO [areas].
+SORT [areas] BY Items.Count USING DESCENDING INTO [largestAreas].
+MAX [areas] BY Count INTO [largestArea].
+FOR EACH [area] IN [largestAreas], DO
+    BAR [area.Key] WITH [area.Count] USING [area.Count] * 100 / [largestArea].
+END FOR.
+
+SUBSECTION "Largest source files".
+SORT [sources] BY Length USING DESCENDING INTO [bySize],
+THEN TAKE 5 INTO [hotspots].
+FOR EACH [hot] IN [hotspots], DO
+    GET TEXT FROM [hot] INTO [hotLines].
+    COUNT [hotLines] INTO [hotLineCount].
+    LINE "[hot.Name] - [hotLineCount] lines, [hot.Length] bytes (in [hot.Directory.Name])".
+END FOR.
+
+# Scanned in parallel; COLLECT INTO keeps the results in the order of [demoScripts].
+SUBSECTION "Demo scripts".
+FOR EACH [script] IN [demoScripts], PARALLEL 4, COLLECT INTO [demoStats], DO
+    GET TEXT FROM [script] INTO [scriptLines].
+    COUNT [scriptLines] INTO [scriptLineCount].
+    MAKE SCRIPTSTAT WITH [script.Name], [scriptLineCount] INTO [stat].
+    YIELD [stat].
+END FOR.
+FOR EACH [stat] IN [demoStats], DO
+    LINE "[stat.NAME]: [stat.LINES] lines".
+END FOR.
+SUM [demoStats] BY LINES INTO [demoTotal].
+LINE "[demoCount] scripts, [demoTotal] lines in total".
+
+SECTION "Quality gates".
+CREATE PROCESS FROM "git" WITH "status", "--porcelain" INTO [statusSpec], THEN RUN [statusSpec] INTO [statusRun].
+CHECK IF [statusRun.StdOut] IS EMPTY INTO [treeClean].
+VERIFY "Working tree is clean" WITH "git status --porcelain" USING [treeClean] INTO [gate].
+SET [findings] TO [findings] + [gate].
+
+CHECK IF {README.md} EXISTS AND {LICENSE} EXISTS AND {CHANGELOG.md} EXISTS AND {ROADMAP.md} EXISTS INTO [rootDocs].
+VERIFY "Root documents present" WITH "README, LICENSE, CHANGELOG, ROADMAP" USING [rootDocs] INTO [gate2].
+SET [findings] TO [findings] + [gate2].
+
+COLLECT "LANGUAGE", "ARCHITECTURE", "SDK", "TOOLING", "CLI" INTO [guides].
+FOR EACH [guide] IN [guides], COLLECT INTO [missingGuides], DO
+    CHECK IF {docs/[guide].md} EXISTS INTO [guideExists].
+    IF NOT [guideExists], THEN
+        YIELD [guide].
+    END IF.
+END FOR.
+COUNT [missingGuides] INTO [missingGuideCount].
+CHECK IF [missingGuideCount] IS 0 INTO [guidesPresent].
+VERIFY "Guides present" WITH "LANGUAGE, ARCHITECTURE, SDK, TOOLING, CLI" USING [guidesPresent] INTO [gate3].
+SET [findings] TO [findings] + [gate3].
+
+GET TEXT FROM {README.md} INTO [readmeLines], THEN TRANSFORM USING JOIN WITH "\n" INTO [readmeText].
+CHECK IF [readmeText] CONTAINS [snapshot.VERSION] INTO [readmeVersion].
+VERIFY "README names the package version" WITH [snapshot.VERSION] USING [readmeVersion] INTO [gate4].
+SET [findings] TO [findings] + [gate4].
+GET TEXT FROM {CHANGELOG.md} INTO [changelogLines], THEN TRANSFORM USING JOIN WITH "\n" INTO [changelogText].
+CHECK IF [changelogText] CONTAINS [snapshot.VERSION] INTO [changelogVersion].
+VERIFY "CHANGELOG has a section for the version" WITH [snapshot.VERSION] USING [changelogVersion] INTO [gate5].
+SET [findings] TO [findings] + [gate5].
+
+# Roadmap checkboxes, read with FILTER over the file's lines; \[ writes a literal bracket.
+GET TEXT FROM {ROADMAP.md} INTO [roadmapLines].
+FILTER [roadmapLines] WHERE IT STARTS WITH "- \[x\]" INTO [roadmapDoneItems].
+FILTER [roadmapLines] WHERE IT STARTS WITH "- \[ \]" INTO [roadmapOpenItems].
+COUNT [roadmapDoneItems] INTO [roadmapDone].
+COUNT [roadmapOpenItems] INTO [roadmapOpen].
+CHECK IF [roadmapOpen] IS 0 INTO [roadmapClosed].
+VERIFY "Roadmap milestone closed" WITH "[roadmapDone] items done, [roadmapOpen] open" USING [roadmapClosed] INTO [gate6].
+SET [findings] TO [findings] + [gate6].
+
+CREATE PROCESS FROM "git" WITH "grep", "-n", "-E", "TODO|FIXME|HACK", "--", "src" INTO [todoSpec], THEN RUN [todoSpec] INTO [todoRun].
+CHECK IF [todoRun.StdOut] IS EMPTY INTO [noTodo].
+VERIFY "No TODO/FIXME/HACK markers in src" WITH "git grep over src" USING [noTodo] INTO [gate7].
+SET [findings] TO [findings] + [gate7].
+
+FILTER [sources] WHERE Length > [largeFileLimit] INTO [oversized].
+COUNT [oversized] INTO [oversizedCount].
+CHECK IF [oversizedCount] IS 0 INTO [noOversized].
+VERIFY "No source file above [largeFileLimit] bytes" WITH "[oversizedCount] file(s) above the threshold, see largest source files" USING [noOversized] INTO [gate8].
+SET [findings] TO [findings] + [gate8].
+
+IF [runTests] IS "true", THEN
+    TRY, DO
+        CREATE PROCESS FROM "dotnet" WITH "test", "FluNET.sln", "-c", "Release", "--nologo", "-v", "q" INTO [testSpec], THEN RUN [testSpec] INTO [testRun].
+        CHECK IF [testRun] IS OK INTO [testsGreen].
+        TRANSFORM [testRun.StdOut] USING SPLIT WITH "Passed!" INTO [testParts],
+        THEN SKIP 1 INTO [testTail],
+        THEN TRANSFORM USING JOIN WITH "" INTO [testSummaryRaw],
+        THEN TRANSFORM USING REPLACE WITH "- Failed: => Failed:" INTO [testSummaryClean],
+        THEN TRANSFORM USING TRIM INTO [testSummary].
+        VERIFY "Test suite passes" WITH [testSummary] USING [testsGreen] INTO [testGate].
+        SET [findings] TO [findings] + [testGate].
+    ON FAILURE
+        VERIFY "Test suite passes" WITH "dotnet test could not be started" USING false INTO [testStartGate].
+        SET [findings] TO [findings] + [testStartGate].
+    END TRY.
+ELSE
+    LINE "Test run skipped by configuration.".
+END IF.
+
+SECTION "Platform support".
+CREATE PROCESS FROM "dotnet" WITH "--list-runtimes" INTO [runtimeSpec], THEN RUN [runtimeSpec] INTO [runtimeRun].
+IF [checkOnline] IS "true", THEN
+    TRY, DO
+        GET RESPONSE FROM {https://dotnetcli.blob.core.windows.net/dotnet/release-metadata/releases-index.json} INTO [releaseResponse].
+        GET STATUS FROM [releaseResponse] INTO [releaseStatus], THEN GET CODE INTO [releaseCode].
+        LINE "Release metadata: HTTP [releaseCode] from dotnetcli.blob.core.windows.net".
+        GET JSON FROM [releaseResponse] INTO [releaseIndex].
+        GET JSON FROM [releaseIndex] AT "releases-index" INTO [channels], THEN LIST ITEMS INTO [channelItems].
+        FOR EACH [channel] IN [channelItems], DO
+            GET TEXT FROM [channel.Value] AT "channel-version" INTO [channelVersion].
+            GET TEXT FROM [channel.Value] AT "latest-release" INTO [channelLatest].
+            GET TEXT FROM [channel.Value] AT "support-phase" INTO [channelPhase].
+            GET TEXT FROM [channel.Value] AT "release-type" INTO [channelType].
+            GET TEXT FROM [channel.Value] AT "eol-date" INTO [channelEol].
+            IF [channelVersion] IS [targetChannel], THEN
+                METRIC "Target channel" WITH "net[channelVersion] ([channelType], [channelPhase])".
+                CHECK IF [channelPhase] IS NOT "eol" INTO [targetSupported].
+                VERIFY "Target framework is supported" WITH ".NET [channelVersion] support phase: [channelPhase], end of support [channelEol]" USING [targetSupported] INTO [supportGate].
+                SET [findings] TO [findings] + [supportGate].
+                CHECK IF [runtimeRun.StdOut] CONTAINS "Microsoft.NETCore.App [channelLatest]" INTO [latestPatch].
+                VERIFY "Latest .NET [channelVersion] patch installed" WITH "latest is [channelLatest]" USING [latestPatch] INTO [patchGate].
+                SET [findings] TO [findings] + [patchGate].
+            END IF.
+            IF [channelVersion] IS [recommendedChannel], THEN
+                METRIC "Recommended channel" WITH "net[channelVersion] ([channelType], [channelPhase]), latest [channelLatest]".
+            END IF.
+        END FOR.
+    ON FAILURE
+        LINE "Release metadata unavailable (offline?); platform checks skipped.".
+    END TRY.
+ELSE
+    LINE "Online checks disabled by configuration.".
+END IF.
+
+FILTER [findings] WHERE IT IS NOT EMPTY INTO [issues].
+COUNT [issues] INTO [issueCount].
+CHECK IF [issueCount] IS 0 INTO [healthy].
+TONE [healthy] INTO [verdictTone].
+TRANSFORM "[healthy]" USING LOWER INTO [healthyJson].
+SAY "".
+IF [healthy], THEN
+    SAY "VERDICT: HEALTHY - every gate passed.".
+ELSE
+    SAY "VERDICT: NEEDS ATTENTION - [issueCount] finding(s):".
+    FOR EACH [issue] IN [issues], DO
+        SAY "  * [issue]".
+    END FOR.
+END IF.
+
+GET TEXT FROM {[out]/body.md} INTO [mdBodyLines], THEN TRANSFORM USING JOIN WITH "\n" INTO [mdBody].
+SAVE "# [title]\n\nGenerated [stamp] by `repo-pulse` (FluNET.Classic) on [osName] ([arch]).\n\n**Findings:** [issueCount]\n[mdBody]\n" TO {[out]/pulse.md} USING ATOMIC.
+
+GET TEXT FROM {[out]/body.html} INTO [htmlBodyLines], THEN TRANSFORM USING JOIN WITH "\n" INTO [htmlBody].
+SAVE "<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<title>[title]</title>
+<style>
+:root { --bg:#0f1320; --panel:#171c2d; --line:#262d45; --text:#e6e9f2; --muted:#8a93ad; --accent:#7aa2ff; --ok:#3ecf8e; --warn:#f5a524; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 'Segoe UI',system-ui,sans-serif; }
+main { max-width:1040px; margin:0 auto; padding:32px 24px 64px; }
+header { display:flex; justify-content:space-between; align-items:flex-end; gap:24px; border-bottom:1px solid var(--line); padding-bottom:20px; }
+h1 { margin:0; font-size:28px; letter-spacing:-0.02em; }
+.sub { color:var(--muted); margin-top:6px; }
+.verdict { padding:10px 18px; border-radius:999px; font-weight:600; white-space:nowrap; }
+.verdict.ok { background:rgba(62,207,142,.15); color:var(--ok); }
+.verdict.warn { background:rgba(245,165,36,.15); color:var(--warn); }
+h2 { margin:36px 0 14px; font-size:13px; text-transform:uppercase; letter-spacing:.12em; color:var(--accent); }
+h3 { margin:22px 0 10px; font-size:15px; color:var(--muted); font-weight:600; }
+.kpi { display:inline-block; vertical-align:top; min-width:150px; margin:0 10px 10px 0; padding:12px 16px; background:var(--panel); border:1px solid var(--line); border-radius:12px; }
+.kpi-label { color:var(--muted); font-size:12px; }
+.kpi-value { font-size:17px; font-weight:600; margin-top:2px; }
+.line { padding:8px 14px; margin:6px 0; background:var(--panel); border-radius:8px; border-left:3px solid var(--accent); font-family:Consolas,monospace; font-size:13px; }
+.bar-row { display:flex; align-items:center; gap:12px; margin:5px 0; }
+.bar-label { width:120px; color:var(--muted); font-size:13px; text-align:right; }
+.bar-track { flex:0 0 420px; }
+.bar { display:block; height:14px; min-width:3px; border-radius:4px; background:linear-gradient(90deg,var(--accent),#b18cff); }
+.bar-value { font-size:13px; font-weight:600; }
+.check { display:flex; align-items:baseline; gap:12px; padding:10px 14px; margin:6px 0; background:var(--panel); border-radius:8px; border:1px solid var(--line); }
+.badge { font-size:11px; font-weight:700; padding:2px 8px; border-radius:6px; }
+.pass .badge { background:rgba(62,207,142,.18); color:var(--ok); }
+.warn .badge { background:rgba(245,165,36,.18); color:var(--warn); }
+.warn { border-color:rgba(245,165,36,.45); }
+.detail { color:var(--muted); font-size:13px; margin-left:auto; text-align:right; }
+footer { margin-top:48px; color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body><main>
+<header><div><h1>[title]</h1><div class='sub'>Generated [stamp] on [osName] ([arch]) for branch [snapshot.BRANCH] at [snapshot.HEAD]</div></div>
+<div class='verdict [verdictTone]'>[issueCount] finding(s)</div></header>
+[htmlBody]
+<footer>Written in FluNET.Classic: samples/repo-pulse/pulse.flu with lib/report.flu</footer>
+</main></body>
+</html>
+" TO {[out]/pulse.html} USING ATOMIC.
+
+TRANSFORM "{\"generatedAt\":\"[stamp]\",\"branch\":\"[snapshot.BRANCH]\",\"head\":\"[snapshot.HEAD]\",\"commits\":[snapshot.COMMITS],\"version\":\"[snapshot.VERSION]\",\"sourceFiles\":[sourceCount],\"testFiles\":[testCount],\"projects\":[projectCount],\"activeDays\":[activeDays],\"findings\":[issueCount],\"healthy\":[healthyJson]}" TO JSON INTO [summary].
+SAVE JSON [summary] TO {[out]/pulse.json}.
+
+SAY "".
+SAY "reports: [out]/pulse.html, pulse.md, pulse.json".
+
+IF [failOnWarnings] IS "true", THEN
+    REQUIRE [healthy] IS true.
+END IF.

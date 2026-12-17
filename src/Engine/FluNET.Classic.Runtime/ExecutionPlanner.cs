@@ -130,8 +130,10 @@ public sealed class ExecutionPlanner
     {
         BoundPipeline pipeline => new("pipeline", null, null, null, TypeName(pipeline.ResultType), null, null, null, Array.Empty<string>(), Array.Empty<ExecutionTrait>(), Array.Empty<ExecutionPlanRole>(), pipeline.Stages.Select(BuildStage).ToArray(), pipeline.Stages.LastOrDefault()?.IsSensitive == true),
         BoundIf conditional => new("if", null, null, null, null, null, null, null, ExpressionCapabilities(conditional.Condition), Array.Empty<ExecutionTrait>(), Array.Empty<ExecutionPlanRole>(), Branches(conditional), conditional.Condition.IsSensitive),
-        BoundForEach loop => new("forEach", null, null, null, null, loop.Variable, null, loop.Parallelism is { } workers ? $"Parallel({workers})" : ClrTypeShape.IsAsyncEnumerableType(loop.Source.Type) ? "Streaming" : null, Array.Empty<string>(), Array.Empty<ExecutionTrait>(), new[] { new ExecutionPlanRole("IN", "Input", "One", TypeName(loop.Source.Type)!, new[] { DescribeValue(loop.Source) }, loop.Source.IsSensitive) }, loop.Body.Statements.Select(BuildStatement).ToArray(), loop.Source.IsSensitive),
+        BoundForEach loop => new("forEach", null, null, null, loop.CollectElementType is null ? null : TypeName(loop.CollectElementType.MakeArrayType()), loop.CollectInto is null ? loop.Variable : $"{loop.Variable} -> {loop.CollectInto}", null, loop.Parallelism is { } workers ? $"Parallel({workers})" : ClrTypeShape.IsAsyncEnumerableType(loop.Source.Type) ? "Streaming" : null, Array.Empty<string>(), Array.Empty<ExecutionTrait>(), new[] { new ExecutionPlanRole("IN", "Input", "One", TypeName(loop.Source.Type)!, new[] { DescribeValue(loop.Source) }, loop.Source.IsSensitive) }, loop.Body.Statements.Select(BuildStatement).ToArray(), loop.Source.IsSensitive),
         BoundTry @try => new("try", null, null, null, null, null, null, null, Array.Empty<string>(), Array.Empty<ExecutionTrait>(), Array.Empty<ExecutionPlanRole>(), TryBranches(@try)),
+        BoundSet set => new("set", "SET", null, null, TypeName(set.Value.Type), set.Variable, null, null, Array.Empty<string>(), Array.Empty<ExecutionTrait>(), new[] { new ExecutionPlanRole("TO", "Input", "One", TypeName(set.Value.Type)!, new[] { DescribeValue(set.Value) }, set.Value.IsSensitive) }, Array.Empty<ExecutionPlanStep>(), set.Value.IsSensitive),
+        BoundYield yield => new("yield", "YIELD", null, null, TypeName(yield.Value.Type), null, null, null, Array.Empty<string>(), Array.Empty<ExecutionTrait>(), new[] { new ExecutionPlanRole("WHAT", "Input", "One", TypeName(yield.Value.Type)!, new[] { DescribeValue(yield.Value) }, yield.Value.IsSensitive) }, Array.Empty<ExecutionPlanStep>(), yield.Value.IsSensitive),
         _ => Empty(statement.GetType().Name)
     };
 
@@ -164,6 +166,8 @@ public sealed class ExecutionPlanner
         BoundFilter filter => new("filter", "FILTER", null, null, TypeName(filter.ResultType), filter.ResultAlias, null, ClrTypeShape.IsAsyncEnumerableType(filter.Source.Type) ? "Streaming" : "Materializing", ExpressionCapabilities(filter.Predicate), new[] { ExecutionTrait.Pure }, new[] { new ExecutionPlanRole("WHAT", "Input", "One", TypeName(filter.Source.Type)!, new[] { DescribeValue(filter.Source) }, filter.Source.IsSensitive) }, Array.Empty<ExecutionPlanStep>(), filter.IsSensitive),
         BoundCheck check => new("check", "CHECK", null, null, TypeName(check.ResultType), check.ResultAlias, null, "Scalar", ExpressionCapabilities(check.Condition), new[] { ExecutionTrait.Pure }, Array.Empty<ExecutionPlanRole>(), Array.Empty<ExecutionPlanStep>(), check.IsSensitive),
         BoundCollection collection => new("collection", collection.Operation, null, null, TypeName(collection.ResultType), collection.ResultAlias, null, IntrinsicExecutionMode(collection.Operation), Array.Empty<string>(), new[] { ExecutionTrait.Pure }, CollectionRoles(collection), Array.Empty<ExecutionPlanStep>(), collection.IsSensitive),
+        BoundCalculate calculate => new("calculate", "CALCULATE", null, null, TypeName(calculate.ResultType), calculate.ResultAlias, null, "Scalar", ExpressionCapabilities(calculate.Expression), new[] { ExecutionTrait.Pure }, Array.Empty<ExecutionPlanRole>(), Array.Empty<ExecutionPlanStep>(), calculate.IsSensitive),
+        BoundCollect collect => new("collect", "COLLECT", null, null, TypeName(collect.ResultType), collect.ResultAlias, null, "Materializing", Array.Empty<string>(), new[] { ExecutionTrait.Pure }, new[] { new ExecutionPlanRole("WHAT", "Input", "ZeroOrMore", TypeName(collect.ElementType)!, collect.Items.Select(x => DescribeValue(x.Value)).ToArray(), collect.IsSensitive) }, Array.Empty<ExecutionPlanStep>(), collect.IsSensitive),
         _ => Empty(stage.GetType().Name, TypeName(stage.ResultType))
     };
 
@@ -176,7 +180,7 @@ public sealed class ExecutionPlanner
 
         if (collection.Argument is not null)
         {
-            string argumentRole = collection.Operation is "SORT" or "GROUP" or "DISTINCT" ? "BY" : "WITH";
+            string argumentRole = collection.Semantic is IntrinsicSemanticKind.Take or IntrinsicSemanticKind.Skip ? "WITH" : "BY";
             roles.Add(new(argumentRole, "Input", "One", TypeName(collection.Argument.Type)!, Array.Empty<ExecutionPlanValue>(), collection.Argument.IsSensitive));
         }
 
@@ -209,6 +213,7 @@ public sealed class ExecutionPlanner
         BoundPropertyValue property => new("property", TypeName(property.Type)!, property.Property, Sensitive: property.IsSensitive),
         BoundInterpolatedValue interpolation => new("interpolation", TypeName(interpolation.Type)!, $"{interpolation.Parts.Count} part(s)", Sensitive: interpolation.IsSensitive),
         BoundExpressionValue expression => new("expression", TypeName(expression.Type)!, Sensitive: expression.IsSensitive),
+        BoundTextResolutionValue resolution => new("runtime-resolution", TypeName(resolution.Type)!, $"{TypeName(resolution.Source.Type)} -> {TypeName(resolution.TargetType)}", ConversionKind.Resolution.ToString(), Sensitive: resolution.IsSensitive),
         BoundConversionValue conversion => new(
             "conversion",
             TypeName(conversion.Type)!,

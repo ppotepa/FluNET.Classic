@@ -83,6 +83,22 @@ The format follows the spirit of [Keep a Changelog](https://keepachangelog.com/e
 - Previous-pipeline (`THEM`) and current-loop-item (`IT`) bindings.
 - Exact native-process argument lists backed by `ProcessStartInfo.ArgumentList`.
 - All NuGet packages now include the repository README as package documentation.
+- Arithmetic operators `+`, `-`, `*`, `/` and `%` with precedence, parentheses and typed results: whole numbers stay `int`/`long`, `/` gives an exact `NUMBER`, `+` joins text and appends to lists, and dates and durations support addition and subtraction. Failures use `FLU-RUN-050` (null or text operand), `FLU-RUN-051` (division by zero) and `FLU-RUN-052` (overflow).
+- `CALCULATE expression INTO [x].` evaluates an expression into a variable.
+- `SET [x] TO expression.` replaces the value of an existing variable in the scope that defined it, keeping its type; it is rejected for undefined variables (`FLU-BIND-245`), loop variables (`FLU-BIND-246`), outer variables inside `PARALLEL` loops (`FLU-BIND-247`) and unconvertible values (`FLU-BIND-248`).
+- `COLLECT a, b [AS TYPE] INTO [list].` builds a typed list, spreading list values; `COLLECT AS TEXT INTO [empty].` makes a typed empty list.
+- `FOR EACH ..., COLLECT INTO [list], DO ... YIELD value. ... END FOR.` builds a list from a loop; `PARALLEL` loops keep the order of their source.
+- `SUM`, `MIN`, `MAX` and `AVERAGE` aggregates, with an optional `BY` selector. `BY` selectors and `TAKE`/`SKIP` amounts accept whole expressions, such as `SORT [items] BY Size * 2`.
+- `IT` refers to the element itself in `FILTER`, `SORT`, `GROUP`, `DISTINCT` and aggregate expressions; `IT.Property` is accepted as well.
+- Record fields keep their declared types through interpolation, arithmetic, typed arguments and item expressions; record names can be used as parameter, `RETURNING` and `COLLECT AS` types. Unknown fields report `FLU-BIND-235` with a suggestion, and a mismatched record type reports `FLU-BIND-236`.
+- Text variables convert to typed role values (files, directories, numbers, enumerations and other resolvable types) when the statement runs; failures report `FLU-RUN-032`. An unqualified sentence prefers the overload that needs no qualifier, and remaining ties list the qualifiers that select one.
+- Resource references interpolate variables, for example `{[dir]/report.txt}`. This changes the meaning of existing references that contain a bracketed name, such as `{https://example.com/?page[size]=10}`; escape those brackets as `\[` and `\]`.
+- String escapes `\[` and `\]` write literal brackets; brackets that cannot hold a variable name, such as `[ ]`, stay literal text.
+- Undefined variables are reported as `FLU-BIND-135` at the variable, with an escape hint inside text, and statements that fail only because an earlier statement failed no longer repeat the error.
+- `flu.json` `sources` are composed with the entry file for `fluc check`, `run`, `plan` and `format`, and diagnostics map back to the right file.
+- Diagnostics printed by `fluc` carry `file(line,column)` locations, including the innermost failing statement for runtime failures; failures handled by `TRY ... ON FAILURE` no longer leave a stale location.
+- Writes to the same path from the standard file, JSON and HTTP download verbs and from file-system storage are serialized, so parallel appends no longer fail with sharing violations. `MOVE FILE` and `COPY FILE` hold both the source and the destination.
+- `fluc check` prints binding warnings after the errors, marked `warning`.
 
 ### Changed
 
@@ -94,6 +110,14 @@ The format follows the spirit of [Keep a Changelog](https://keepachangelog.com/e
 - `READ` is accepted as a GET surface alias and formatter output uses the canonical GET form.
 - Native process arguments use the canonical `WITH` role while accepting `ARGUMENTS` as a surface alias.
 - The native-process demo now uses the production typed process contract and current result/property names.
+
+### Fixed
+
+- `fluc run` no longer prints the final statement result a second time for file and project runs.
+- `fluc format` keeps blank lines, comments, multi-line strings and resource references as written, and keeps parentheses that change the meaning of an arithmetic expression. The canonical form escapes literal brackets in text so it always parses back to the same script.
+- A stray token, such as a doubled `.`, no longer makes the parser loop forever.
+- The documented `DELETE AT {./old.log}` example no longer uses a `FILE` qualifier the standard vocabulary does not define.
+- Properties inherited through interfaces, such as `Count` on a group's items, are visible in item expressions and interpolation, so groups can be sorted with `SORT [groups] BY Items.Count`.
 
 ## [0.2.0-alpha.2] - 2026-08-31
 

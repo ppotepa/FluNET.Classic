@@ -15,6 +15,24 @@ public sealed class RuntimeState
 
     public void SetVariable(string name, object? value) => _scopes.Peek()[name] = value;
 
+    /// <summary>Replaces an existing variable in the scope that defines it (SET); defines it locally otherwise.</summary>
+    public void AssignVariable(string name, object? value)
+    {
+        foreach (Dictionary<string, object?> scope in _scopes)
+            if (scope.ContainsKey(name))
+            {
+                scope[name] = value;
+                return;
+            }
+        SetVariable(name, value);
+    }
+
+    /// <summary>Receives YIELD values for the nearest enclosing FOR EACH ..., COLLECT INTO loop.</summary>
+    internal List<object?>? YieldSink
+    {
+        get; set;
+    }
+
     public bool TryGetVariable(string name, out object? value)
     {
         foreach (Dictionary<string, object?> scope in _scopes)

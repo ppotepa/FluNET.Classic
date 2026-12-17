@@ -81,7 +81,17 @@ public sealed record BoundCollection(
     }
 
 }
-public sealed record BoundScriptParameter(string RoleName, string Name, Type Type);
+public sealed record BoundCalculate(BoundExpression Expression, string? ResultAlias, TextSpan Span) : BoundStage(Expression.Type, Span)
+{
+    public override bool IsSensitive => Expression.IsSensitive;
+}
+/// <summary>One COLLECT input. A spread item contributes each of its elements; any other item contributes itself.</summary>
+public sealed record BoundCollectItem(BoundValue Value, bool Spread);
+public sealed record BoundCollect(IReadOnlyList<BoundCollectItem> Items, Type ElementType, string? ResultAlias, TextSpan Span) : BoundStage(ElementType.MakeArrayType(), Span)
+{
+    public override bool IsSensitive => Items.Any(x => x.Value.IsSensitive) || SensitiveValueMetadata.IsSensitiveType(ElementType);
+}
+public sealed record BoundScriptParameter(string RoleName, string Name, Type Type, FluRecordSchema? Schema = null);
 public sealed class BoundScriptCallable(string name, string? qualifier, DefinitionKind kind, IReadOnlyList<BoundScriptParameter> parameters, Type returnType, BoundBlock body, TextSpan span)
 {
     public string Name { get; } = name;
@@ -91,6 +101,10 @@ public sealed class BoundScriptCallable(string name, string? qualifier, Definiti
     public Type ReturnType { get; } = returnType;
     public BoundBlock Body { get; set; } = body;
     public TextSpan Span { get; } = span;
+    public FluRecordSchema? ReturnSchema
+    {
+        get; init;
+    }
     public bool IsFunction => Kind == DefinitionKind.Function;
 }
 public sealed record BoundScriptCall(BoundScriptCallable Callable, IReadOnlyList<BoundScriptArgument> Arguments, string? ResultAlias, TextSpan Span) : BoundStage(Callable.ReturnType, Span)
@@ -106,7 +120,9 @@ public sealed record BoundRecordFieldValue(FluRecordField Field, BoundValue Valu
 public sealed record BoundReturn(BoundValue? Value, TextSpan Span) : BoundStatement(Span);
 public sealed record BoundFlowVariable(string Name, Type Type);
 public sealed record BoundIf(BoundExpression Condition, BoundBlock Then, BoundBlock? Else, IReadOnlyList<BoundFlowVariable> PromotedVariables, TextSpan Span) : BoundStatement(Span);
-public sealed record BoundForEach(string Variable, BoundValue Source, Type ElementType, int? Parallelism, BoundBlock Body, TextSpan Span) : BoundStatement(Span);
+public sealed record BoundForEach(string Variable, BoundValue Source, Type ElementType, int? Parallelism, BoundBlock Body, TextSpan Span, string? CollectInto = null, Type? CollectElementType = null) : BoundStatement(Span);
+public sealed record BoundYield(BoundValue Value, TextSpan Span) : BoundStatement(Span);
+public sealed record BoundSet(string Variable, BoundValue Value, TextSpan Span) : BoundStatement(Span);
 public sealed record BoundTry(BoundBlock Body, BoundBlock? Failure, BoundBlock? Finally, TextSpan Span) : BoundStatement(Span);
 public sealed record BoundRole(RoleSlotDescriptor Slot, IReadOnlyList<BoundValue> Values, TextSpan Span)
 {
@@ -134,6 +150,15 @@ public sealed record BoundExpressionValue(BoundExpression Expression, TextSpan S
 {
     public override bool IsSensitive => Expression.IsSensitive;
 }
+/// <summary>
+/// Text known only at run time (a variable, projection or interpolation) bound to a typed role. The text is
+/// resolved with the same resolvers as literals when the value is materialized. <paramref name="Probe"/> is the
+/// value resolved from the interpolation's literal skeleton at bind time; it only ranks overloads.
+/// </summary>
+public sealed record BoundTextResolutionValue(BoundValue Source, Type TargetType, Func<string, ResolutionResult> Resolve, TextSpan Span, object? Probe = null) : BoundValue(TargetType, Span)
+{
+    public override bool IsSensitive => base.IsSensitive || Source.IsSensitive;
+}
 public sealed record BoundConversionValue(BoundValue Source, Type TargetType, ConversionKind Kind, int Cost, TextSpan Span, ConversionPlan? Plan = null) : BoundValue(TargetType, Span)
 {
     public override bool IsSensitive => base.IsSensitive || Source.IsSensitive;
@@ -158,7 +183,7 @@ public sealed record BoundPredicateExpression(PredicateDescriptor Descriptor, Bo
     public string Predicate => Descriptor.Name;
     public override bool IsSensitive => Operand.IsSensitive;
 }
-public sealed record BoundBinaryExpression(BoundExpression Left, OperatorDescriptor Descriptor, BoundExpression Right, TextSpan Span) : BoundExpression(Descriptor.EffectiveResultType, Span)
+public sealed record BoundBinaryExpression(BoundExpression Left, OperatorDescriptor Descriptor, BoundExpression Right, TextSpan Span, Type? ResultTypeOverride = null) : BoundExpression(ResultTypeOverride ?? Descriptor.EffectiveResultType, Span)
 {
     public string Operator => Descriptor.Name;
     public override bool IsSensitive => base.IsSensitive || Left.IsSensitive || Right.IsSensitive;

@@ -58,6 +58,7 @@ public sealed class SaveTextWithMode : IVerb<string>, ISave, IWhat<string>, ITo<
     public async ValueTask<string> ExecuteAsync(VerbExecutionContext context, CancellationToken cancellationToken = default)
     {
         _file.Directory?.Create();
+        using IDisposable writeLock = await FileWriteLock.AcquireAsync(_file.FullName, cancellationToken).ConfigureAwait(false);
         if (_mode == FileWriteMode.APPEND)
             await File.AppendAllTextAsync(_file.FullName, _text, cancellationToken).ConfigureAwait(false);
         else if (_mode == FileWriteMode.ATOMIC)
@@ -89,7 +90,7 @@ public sealed class CopyDirectory : IVerb<DirectoryInfo>, ICopy, IWhat<Directory
         _source = source;
         _destination = destination;
     }
-    public ValueTask<DirectoryInfo> ExecuteAsync(VerbExecutionContext context, CancellationToken cancellationToken = default)
+    public async ValueTask<DirectoryInfo> ExecuteAsync(VerbExecutionContext context, CancellationToken cancellationToken = default)
     {
         if (!_source.Exists)
             throw new DirectoryNotFoundException(_source.FullName);
@@ -100,10 +101,11 @@ public sealed class CopyDirectory : IVerb<DirectoryInfo>, ICopy, IWhat<Directory
         {
             string target = Path.Combine(_destination.FullName, Path.GetRelativePath(_source.FullName, file.FullName));
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            file.CopyTo(target, true);
+            using (await FileWriteLock.AcquireAsync(target, cancellationToken).ConfigureAwait(false))
+                file.CopyTo(target, true);
         }
         _destination.Refresh();
-        return ValueTask.FromResult(_destination);
+        return _destination;
     }
 }
 

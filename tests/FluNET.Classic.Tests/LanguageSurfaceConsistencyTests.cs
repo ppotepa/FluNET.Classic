@@ -119,6 +119,13 @@ public class LanguageSurfaceConsistencyTests
         Assert.That(status, Is.TypeOf<FluRecord>());
         Assert.That(writer.Lines, Does.Contain("surface-ok"));
         Assert.That(writer.Lines, Does.Contain("cleanup"));
+        Assert.That(result.State.TryGetVariable("squares", out object? squares), Is.True);
+        Assert.That(squares, Is.EqualTo(new[] { 9m, 1m, 4m }));
+        Assert.That(result.State.TryGetVariable("total", out object? total), Is.True);
+        Assert.That(total, Is.EqualTo(6m));
+        Assert.That(result.State.TryGetVariable("ratio", out object? ratio), Is.True);
+        Assert.That(ratio, Is.EqualTo(1.5m));
+        Assert.That(writer.Lines, Does.Contain("[sum] 6 of 3 200"));
     }
 
     private static IEnumerable<string> CanonicalRoundTripSources => new[]
@@ -133,6 +140,14 @@ public class LanguageSurfaceConsistencyTests
         "DEFINE FUNCTION NORMALIZE, WHAT [value] AS TEXT, RETURNING TEXT, DO\nRETURN [value].\nEND FUNCTION.",
         "DEFINE TASK REPORT, WHAT [value] AS TEXT, RETURNING TEXT, DO\nRETURN [value].\nEND TASK.",
         "DEFINE RECORD USER, NAME AS TEXT, AGE AS INTEGER.\nMAKE USER WITH \"Ada\", 42 INTO [user].",
+        "CALCULATE ([a] + 1) * [b] % 3 - [c] / 2 INTO [d].",
+        "SET [total] TO [total] + [item.Amount].",
+        "COLLECT [first], \"x\" AS TEXT INTO [list].",
+        "FOR EACH [item] IN [items], PARALLEL 2, COLLECT INTO [names], DO\nYIELD [item.Name].\nEND FOR.",
+        "SORT [items] BY IT USING DESCENDING INTO [sorted].",
+        "SUM [items] BY Length INTO [total].",
+        "SAVE \"x\" TO {[dir]/out.txt}.",
+        "SAY \"\\[x\\] done\".",
         "SORT [items] BY NAME USING ASCENDING INTO [sorted].\nGROUP [items] BY NAME INTO [groups].\nTAKE 2 FROM [items] INTO [first].\nSKIP 1 FROM [items] INTO [rest].\nDISTINCT [items] USING DEFAULT INTO [unique].\nCOUNT [items] INTO [count]."
     };
 

@@ -106,7 +106,11 @@ public sealed class LoadText : Load<string[], FileInfo>
 public sealed class SaveText : Save<string, FileInfo>
 {
     public SaveText([What] string what, [To] FileInfo to) : base(what, to) { }
-    protected override ValueTask SaveAsync(string what, FileInfo to, CancellationToken cancellationToken) => new(File.WriteAllTextAsync(to.FullName, what, cancellationToken));
+    protected override async ValueTask SaveAsync(string what, FileInfo to, CancellationToken cancellationToken)
+    {
+        using (await FileWriteLock.AcquireAsync(to.FullName, cancellationToken).ConfigureAwait(false))
+            await File.WriteAllTextAsync(to.FullName, what, cancellationToken).ConfigureAwait(false);
+    }
 }
 
 [Qualifier("TEXT")]
@@ -114,7 +118,11 @@ public sealed class SaveText : Save<string, FileInfo>
 public sealed class SaveLines : Save<string[], FileInfo>
 {
     public SaveLines([What] string[] what, [To] FileInfo to) : base(what, to) { }
-    protected override ValueTask SaveAsync(string[] what, FileInfo to, CancellationToken cancellationToken) => new(File.WriteAllLinesAsync(to.FullName, what, cancellationToken));
+    protected override async ValueTask SaveAsync(string[] what, FileInfo to, CancellationToken cancellationToken)
+    {
+        using (await FileWriteLock.AcquireAsync(to.FullName, cancellationToken).ConfigureAwait(false))
+            await File.WriteAllLinesAsync(to.FullName, what, cancellationToken).ConfigureAwait(false);
+    }
 }
 
 [Qualifier("BINARY")]
@@ -122,7 +130,11 @@ public sealed class SaveLines : Save<string[], FileInfo>
 public sealed class SaveBinary : Save<byte[], FileInfo>
 {
     public SaveBinary([What] byte[] what, [To] FileInfo to) : base(what, to) { }
-    protected override ValueTask SaveAsync(byte[] what, FileInfo to, CancellationToken cancellationToken) => new(File.WriteAllBytesAsync(to.FullName, what, cancellationToken));
+    protected override async ValueTask SaveAsync(byte[] what, FileInfo to, CancellationToken cancellationToken)
+    {
+        using (await FileWriteLock.AcquireAsync(to.FullName, cancellationToken).ConfigureAwait(false))
+            await File.WriteAllBytesAsync(to.FullName, what, cancellationToken).ConfigureAwait(false);
+    }
 }
 
 [Qualifier("LENGTH")]
@@ -170,17 +182,21 @@ public sealed class CreateFile : IVerb<FileInfo>, ICreate, IAt<FileInfo>, IPipel
 {
     private readonly FileInfo _file;
     public CreateFile([At] FileInfo file) => _file = file;
-    public ValueTask<FileInfo> ExecuteAsync(VerbExecutionContext context, CancellationToken cancellationToken = default)
+    public async ValueTask<FileInfo> ExecuteAsync(VerbExecutionContext context, CancellationToken cancellationToken = default)
     {
         _file.Directory?.Create();
-        if (!_file.Exists)
+        using (await FileWriteLock.AcquireAsync(_file.FullName, cancellationToken).ConfigureAwait(false))
         {
-            using (_file.Create())
-            {
-            }
             _file.Refresh();
+            if (!_file.Exists)
+            {
+                using (_file.Create())
+                {
+                }
+                _file.Refresh();
+            }
         }
-        return ValueTask.FromResult(_file);
+        return _file;
     }
 }
 
@@ -195,12 +211,13 @@ public sealed class CopyFile : IVerb<FileInfo>, ICopy, IWhat<FileInfo>, ITo<File
         _source = source;
         _destination = destination;
     }
-    public ValueTask<FileInfo> ExecuteAsync(VerbExecutionContext context, CancellationToken cancellationToken = default)
+    public async ValueTask<FileInfo> ExecuteAsync(VerbExecutionContext context, CancellationToken cancellationToken = default)
     {
         _destination.Directory?.Create();
-        _source.CopyTo(_destination.FullName, overwrite: true);
+        using (await FileWriteLock.AcquireAllAsync([_source.FullName, _destination.FullName], cancellationToken).ConfigureAwait(false))
+            _source.CopyTo(_destination.FullName, overwrite: true);
         _destination.Refresh();
-        return ValueTask.FromResult(_destination);
+        return _destination;
     }
 }
 
@@ -215,12 +232,13 @@ public sealed class MoveFile : IVerb<FileInfo>, IMove, IWhat<FileInfo>, ITo<File
         _source = source;
         _destination = destination;
     }
-    public ValueTask<FileInfo> ExecuteAsync(VerbExecutionContext context, CancellationToken cancellationToken = default)
+    public async ValueTask<FileInfo> ExecuteAsync(VerbExecutionContext context, CancellationToken cancellationToken = default)
     {
         _destination.Directory?.Create();
-        _source.MoveTo(_destination.FullName, overwrite: true);
+        using (await FileWriteLock.AcquireAllAsync([_source.FullName, _destination.FullName], cancellationToken).ConfigureAwait(false))
+            _source.MoveTo(_destination.FullName, overwrite: true);
         _destination.Refresh();
-        return ValueTask.FromResult(_destination);
+        return _destination;
     }
 }
 
@@ -228,11 +246,15 @@ public sealed class MoveFile : IVerb<FileInfo>, IMove, IWhat<FileInfo>, ITo<File
 public sealed class DeleteFile : Delete<FileInfo>, IAt<FileInfo>
 {
     public DeleteFile([At] FileInfo at) : base(at) { }
-    protected override ValueTask<bool> DeleteAsync(FileInfo from, CancellationToken cancellationToken)
+    protected override async ValueTask<bool> DeleteAsync(FileInfo from, CancellationToken cancellationToken)
     {
-        bool existed = from.Exists;
-        if (existed)
-            from.Delete();
-        return ValueTask.FromResult(existed);
+        using (await FileWriteLock.AcquireAsync(from.FullName, cancellationToken).ConfigureAwait(false))
+        {
+            from.Refresh();
+            bool existed = from.Exists;
+            if (existed)
+                from.Delete();
+            return existed;
+        }
     }
 }

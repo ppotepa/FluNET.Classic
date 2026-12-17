@@ -28,7 +28,8 @@ public sealed class FileSystemStorageProvider : IStorageProvider
     {
         string path = Resolve(key);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        await File.WriteAllBytesAsync(path, data.ToArray(), cancellationToken).ConfigureAwait(false);
+        using (await FileWriteLock.AcquireAsync(path, cancellationToken).ConfigureAwait(false))
+            await File.WriteAllBytesAsync(path, data.ToArray(), cancellationToken).ConfigureAwait(false);
     }
     public ValueTask<bool> DeleteAsync(StorageKey key, CancellationToken cancellationToken = default)
     {

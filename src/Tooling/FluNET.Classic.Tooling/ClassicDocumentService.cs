@@ -206,7 +206,7 @@ public sealed class ClassicDocumentService
         ParseResult parse = _parser.Parse(source);
         if (!parse.Success)
             throw new InvalidOperationException(string.Join(Environment.NewLine, parse.Diagnostics.Select(x => $"{x.Code}: {x.Message}")));
-        return _formatter.Format(parse.Script);
+        return _formatter.Format(parse.Script, source);
     }
 
     public ExecutionPlan Plan(string source, IReadOnlyDictionary<string, Type>? variableTypes = null) => Analyze(source, variableTypes).Plan;

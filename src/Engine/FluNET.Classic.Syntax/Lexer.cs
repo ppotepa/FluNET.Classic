@@ -24,6 +24,19 @@ public enum TokenKind
 }
 
 public sealed record SyntaxToken(TokenKind Kind, string Text, object? Value, TextSpan Span);
+
+/// <summary>
+/// Markers the lexer places in string token values for the escapes <c>\[</c> and <c>\]</c>. The parser turns them
+/// back into literal brackets after interpolation has been resolved, so an escaped bracket never starts a
+/// <c>[variable]</c> interpolation.
+/// </summary>
+public static class StringLiteralEscapes
+{
+    public const char OpenBracket = '\uE000';
+    public const char CloseBracket = '\uE001';
+
+    public static string Unescape(string value) => value.Replace(OpenBracket, '[').Replace(CloseBracket, ']');
+}
 public sealed record LexicalDiagnostic(string Code, string Message, TextSpan Span);
 public sealed record LexResult(IReadOnlyList<SyntaxToken> Tokens, IReadOnlyList<LexicalDiagnostic> Diagnostics);
 
@@ -119,6 +132,13 @@ public sealed class ClassicLexer
                         sb.Append(source[i++]);
                         continue;
                     }
+                    // \[ and \] keep a bracket literal; every other backslash stays as written (Windows paths).
+                    if (source[i] == '\\' && i + 1 < source.Length && source[i + 1] is '[' or ']')
+                    {
+                        sb.Append(source[i + 1] == '[' ? StringLiteralEscapes.OpenBracket : StringLiteralEscapes.CloseBracket);
+                        i += 2;
+                        continue;
+                    }
                     sb.Append(source[i++]);
                 }
                 if (depth > 0)
@@ -180,6 +200,12 @@ public sealed class ClassicLexer
                             case '\'':
                                 sb.Append('\'');
                                 break;
+                            case '[':
+                                sb.Append(StringLiteralEscapes.OpenBracket);
+                                break;
+                            case ']':
+                                sb.Append(StringLiteralEscapes.CloseBracket);
+                                break;
                             default:
                                 diagnostics.Add(new("FLU-LEX-004", $"Unknown escape sequence '\\{escaped}'.", new(escapeStart, 2)));
                                 sb.Append(escaped);
@@ -192,6 +218,16 @@ public sealed class ClassicLexer
                 if (!closed)
                     diagnostics.Add(new("FLU-LEX-003", $"Unterminated string literal; expected closing '{quote}'.", new(start, i - start)));
                 tokens.Add(new(TokenKind.String, source[start..i], sb.ToString(), new(start, i - start)));
+                continue;
+            }
+            bool afterValue = tokens.Count > 0 && tokens[^1].Kind is TokenKind.Variable or TokenKind.Number or TokenKind.String or TokenKind.Reference or TokenKind.RightParen;
+            bool nextIsSeparator = i + 1 >= source.Length || char.IsWhiteSpace(source[i + 1]);
+            // "3 -4" is two values and "3 - 4" or "3-4" is a subtraction: a '-' that follows a space and touches a
+            // digit starts a negative number, as in languages where values are written side by side.
+            bool negativeNumber = ch == '-' && i > 0 && char.IsWhiteSpace(source[i - 1]) && i + 1 < source.Length && char.IsDigit(source[i + 1]);
+            if (ch is '+' or '-' or '*' or '/' or '%' && (afterValue || nextIsSeparator) && !negativeNumber)
+            {
+                tokens.Add(new(TokenKind.Operator, ch.ToString(), ch.ToString(), new(i++, 1)));
                 continue;
             }
             if (char.IsDigit(ch) || (ch == '-' && i + 1 < source.Length && char.IsDigit(source[i + 1])))

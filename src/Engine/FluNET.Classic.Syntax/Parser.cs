@@ -44,6 +44,7 @@ public sealed class ClassicParser
         {
             if (IsWord("ELSE") || IsWord("END") || IsWord("FINALLY") || IsWord("ON") && IsWord("FAILURE", 1))
                 break;
+            int before = _position;
             StatementNode? statement = ParseStatement();
             if (statement is not null)
             {
@@ -54,9 +55,12 @@ public sealed class ClassicParser
             else
             {
                 SkipToBoundary();
-                if (Current.Kind == TokenKind.RightBrace)
+                if (Current.Kind is TokenKind.RightBrace or TokenKind.Period)
                     Advance();
             }
+            // Recovery must always make progress, otherwise one stray token repeats its diagnostic forever.
+            if (_position == before && Current.Kind != TokenKind.End)
+                Advance();
             SkipNewLines();
         }
         return result;
@@ -76,6 +80,10 @@ public sealed class ClassicParser
             return IsWord("RECORD", 1) ? ParseRecordDefinition() : ParseDefinition();
         if (IsWord("RETURN"))
             return ParseReturn();
+        if (IsWord("YIELD"))
+            return ParseYield();
+        if (IsWord("SET") && Peek(1).Kind == TokenKind.Variable)
+            return ParseSet();
         return ParsePipeline();
     }
     private CommentStatementNode ParseComment()
@@ -111,13 +119,16 @@ public sealed class ClassicParser
         ExpectWord("IN", "FLU-SYN-112", "FOR EACH requires IN.");
         ExpressionNode source = ParseExpressionUntil("DO");
         int? parallelism = null;
-        if (Current.Kind == TokenKind.Comma)
+        string? collectInto = null;
+        bool sawOption = false;
+        while (Current.Kind == TokenKind.Comma)
         {
             int saved = _position;
             Advance();
             SkipNewLines();
-            if (IsWord("PARALLEL"))
+            if (IsWord("PARALLEL") && parallelism is null)
             {
+                sawOption = true;
                 Advance();
                 if (Current.Kind == TokenKind.Number)
                 {
@@ -125,25 +136,44 @@ public sealed class ClassicParser
                     Advance();
                 }
                 else
+                {
+                    parallelism = 0;
                     _diagnostics.Add(new("FLU-SYN-118", "PARALLEL requires a positive worker count.", Current.Span));
+                }
                 if (Current.Kind != TokenKind.Comma)
                     _diagnostics.Add(new("FLU-SYN-119", "PARALLEL requires ', DO'.", Current.Span));
-                else
-                    Advance();
-                SkipNewLines();
-                ExpectWord("DO", "FLU-SYN-113", "FOR EACH requires ', DO'.");
-                SkipNewLines();
+                continue;
             }
-            else
-                _position = saved;
+            if (IsWord("COLLECT") && collectInto is null)
+            {
+                sawOption = true;
+                Advance();
+                ExpectWord("INTO", "FLU-SYN-186", "FOR EACH ..., COLLECT requires INTO [variable].");
+                if (Current.Kind == TokenKind.Variable)
+                    collectInto = Advance().Value?.ToString() ?? string.Empty;
+                else
+                    _diagnostics.Add(new("FLU-SYN-186", "FOR EACH ..., COLLECT requires INTO [variable].", Current.Span));
+                if (Current.Kind != TokenKind.Comma)
+                    _diagnostics.Add(new("FLU-SYN-113", "FOR EACH requires ', DO'.", Current.Span));
+                continue;
+            }
+            _position = saved;
+            break;
         }
-        if (parallelism is <= 0)
+        if (parallelism is <= 0 && !_diagnostics.Any(x => x.Code == "FLU-SYN-118"))
             _diagnostics.Add(new("FLU-SYN-118", "PARALLEL requires a positive worker count.", Previous.Span));
-        if (parallelism is null)
+        if (sawOption && Current.Kind == TokenKind.Comma)
+        {
+            Advance();
+            SkipNewLines();
+            ExpectWord("DO", "FLU-SYN-113", "FOR EACH requires ', DO'.");
+            SkipNewLines();
+        }
+        else if (!sawOption)
             ConsumeDo("FLU-SYN-113", "FOR EACH requires ', DO'.");
         BlockNode body = ParseNamedBlock("FOR", allowElse: false);
         ExpectEnd("FOR", "FLU-SYN-114", "FOR EACH requires END FOR.");
-        return new(variable.Value?.ToString() ?? string.Empty, source, parallelism, body, TextSpan.FromBounds(start, Previous.Span.End));
+        return new(variable.Value?.ToString() ?? string.Empty, source, parallelism, body, TextSpan.FromBounds(start, Previous.Span.End), collectInto);
     }
     private TryNode ParseTry()
     {
@@ -274,6 +304,33 @@ public sealed class ClassicParser
         ExpressionNode? value = IsStageBoundary(Current) ? null : ParseExpressionUntil();
         return new(value, TextSpan.FromBounds(start, value?.Span.End ?? Previous.Span.End));
     }
+    private YieldNode ParseYield()
+    {
+        int start = Advance().Span.Start;
+        if (IsStageBoundary(Current))
+        {
+            _diagnostics.Add(new("FLU-SYN-187", "YIELD requires a value.", Current.Span));
+            return new(new LiteralExpression(null, Current.Span), TextSpan.FromBounds(start, Previous.Span.End));
+        }
+        ExpressionNode value = ParseExpressionUntil();
+        return new(value, TextSpan.FromBounds(start, value.Span.End));
+    }
+    private SetNode ParseSet()
+    {
+        int start = Advance().Span.Start;
+        SyntaxToken variable = Advance();
+        string name = variable.Value?.ToString() ?? string.Empty;
+        if (name.Contains('.'))
+            _diagnostics.Add(new("FLU-SYN-185", "SET replaces a whole variable; it cannot assign to a property.", variable.Span));
+        ExpectWord("TO", "FLU-SYN-184", "SET requires TO.");
+        if (IsStageBoundary(Current))
+        {
+            _diagnostics.Add(new("FLU-SYN-184", "SET requires a value after TO.", Current.Span));
+            return new(name, new LiteralExpression(null, Current.Span), TextSpan.FromBounds(start, Previous.Span.End));
+        }
+        ExpressionNode value = ParseExpressionUntil();
+        return new(name, value, TextSpan.FromBounds(start, value.Span.End));
+    }
     private BlockNode ParseNamedBlock(string owner, bool allowElse)
     {
         int start = Current.Span.Start;
@@ -326,6 +383,10 @@ public sealed class ClassicParser
             return ParseCheck();
         if (IsWord("REQUIRE"))
             return ParseRequire();
+        if (IsWord("CALCULATE"))
+            return ParseCalculate();
+        if (IsWord("COLLECT"))
+            return ParseCollect();
         if (Current.Kind == TokenKind.Word && _language.TryGetIntrinsic(Current.Text, out IntrinsicDescriptor intrinsic))
             return ParseIntrinsic(intrinsic);
         return ParseSentence();
@@ -356,6 +417,49 @@ public sealed class ClassicParser
         string? alias = ParseOptionalResultAlias();
         return new(condition, alias, TextSpan.FromBounds(start, alias is not null ? Previous.Span.End : condition.Span.End), true);
     }
+    private CalculateStageNode ParseCalculate()
+    {
+        int start = Advance().Span.Start;
+        if (IsResultBinding() || IsStageBoundary(Current))
+        {
+            _diagnostics.Add(new("FLU-SYN-180", "CALCULATE requires an expression.", Current.Span));
+            string? missingAlias = ParseOptionalResultAlias();
+            return new(new LiteralExpression(null, Current.Span), missingAlias, TextSpan.FromBounds(start, Previous.Span.End));
+        }
+        ExpressionNode expression = ParseExpressionUntil("INTO", "THEN", "ELSE");
+        string? alias = ParseOptionalResultAlias();
+        return new(expression, alias, TextSpan.FromBounds(start, alias is not null ? Previous.Span.End : expression.Span.End));
+    }
+    private CollectStageNode ParseCollect()
+    {
+        int start = Advance().Span.Start;
+        var values = new List<ExpressionNode>();
+        string? elementType = null;
+        while (!IsStageBoundary(Current) && !IsResultBinding())
+        {
+            if (Current.Kind == TokenKind.Comma)
+            {
+                Advance();
+                SkipNewLines();
+                continue;
+            }
+            if (IsWord("AS"))
+            {
+                Advance();
+                if (Current.Kind == TokenKind.Word)
+                    elementType = Advance().Text;
+                else
+                    _diagnostics.Add(new("FLU-SYN-182", "COLLECT AS requires a type name.", Current.Span));
+                continue;
+            }
+            int before = _position;
+            values.Add(ParseExpressionUntil("AS", "INTO", "THEN", "ELSE"));
+            if (_position == before)
+                Advance();
+        }
+        string? alias = ParseOptionalResultAlias();
+        return new(values, elementType, alias, TextSpan.FromBounds(start, Math.Max(start, Previous.Span.End)));
+    }
     private CollectionStageNode ParseIntrinsic(IntrinsicDescriptor intrinsic)
     {
         SyntaxToken operation = Advance();
@@ -370,10 +474,10 @@ public sealed class ClassicParser
                 if (!IsWord("BY"))
                     source = ParseAtomic();
                 ExpectWord("BY", "FLU-SYN-160", $"{name} requires BY.");
-                argument = ParseAtomic();
+                argument = ParseIntrinsicArgument(intrinsic, "INTO", "THEN", "ELSE", "USING");
                 break;
             case IntrinsicSyntaxKind.CollectionAmountFrom:
-                argument = ParseAtomic();
+                argument = ParseIntrinsicArgument(intrinsic, "FROM", "INTO", "THEN", "ELSE", "USING");
                 if (IsWord("FROM"))
                 {
                     Advance();
@@ -381,12 +485,13 @@ public sealed class ClassicParser
                 }
                 break;
             case IntrinsicSyntaxKind.CollectionDistinct:
+            case IntrinsicSyntaxKind.CollectionSelectorOptional:
                 if (!IsWord("BY") && !IsResultBinding() && !IsStageBoundary(Current))
                     source = ParseAtomic();
                 if (IsWord("BY"))
                 {
                     Advance();
-                    argument = ParseAtomic();
+                    argument = ParseIntrinsicArgument(intrinsic, "INTO", "THEN", "ELSE", "USING");
                 }
                 break;
             case IntrinsicSyntaxKind.CollectionSourceOptional:
@@ -416,6 +521,9 @@ public sealed class ClassicParser
         return new(name, source, argument, strategy, alias, TextSpan.FromBounds(start, end));
     }
     private bool IsResultBinding() => IsWord("INTO");
+    /// <summary>A selector or amount is a whole expression (<c>BY Size * 2</c>, <c>TAKE [n] - 1</c>) that ends at the next role word.</summary>
+    private ExpressionNode ParseIntrinsicArgument(IntrinsicDescriptor intrinsic, params string[] stops) =>
+        ParseExpressionUntil(intrinsic.StrategyRole is { Length: > 0 } role && !stops.Contains(role, StringComparer.OrdinalIgnoreCase) ? [.. stops, role] : stops);
 
     private SentenceNode? ParseSentence()
     {
@@ -648,7 +756,7 @@ public sealed class ClassicParser
         return token.Kind switch
         {
             TokenKind.Variable => ParseVariable(token),
-            TokenKind.Reference => new ReferenceExpression(token.Value?.ToString() ?? string.Empty, token.Span),
+            TokenKind.Reference => ParseReference(token),
             TokenKind.String => ParseInterpolated(token),
             TokenKind.Number => new LiteralExpression(token.Value, token.Span),
             TokenKind.Word when token.Text.Equals("true", StringComparison.OrdinalIgnoreCase) => new LiteralExpression(true, token.Span),
@@ -676,7 +784,38 @@ public sealed class ClassicParser
     }
     private static ExpressionNode ParseInterpolated(SyntaxToken token)
     {
+        IReadOnlyList<ExpressionNode> parts = SplitInterpolation(token.Value?.ToString() ?? string.Empty, token.Span);
+        return parts.Count == 1 && parts[0] is LiteralExpression literal ? literal : new InterpolatedStringExpression(parts, token.Span);
+    }
+    private static ExpressionNode ParseReference(SyntaxToken token)
+    {
         string text = token.Value?.ToString() ?? string.Empty;
+        IReadOnlyList<ExpressionNode> parts = SplitInterpolation(text, token.Span);
+        return parts.All(x => x is LiteralExpression) ? new ReferenceExpression(StringLiteralEscapes.Unescape(text), token.Span) : new InterpolatedReferenceExpression(parts, token.Span);
+    }
+    /// <summary>
+    /// Splits text into literal and <c>[variable]</c> parts. Adjacent literal parts are merged and escaped
+    /// brackets are restored, so text without real interpolations stays a single literal.
+    /// </summary>
+    private static IReadOnlyList<ExpressionNode> SplitInterpolation(string text, TextSpan span)
+    {
+        var raw = new List<ExpressionNode>();
+        foreach (ExpressionNode part in ScanInterpolation(text, new SyntaxToken(TokenKind.String, text, text, span)))
+        {
+            if (part is LiteralExpression { Value: string value } && raw.Count > 0 && raw[^1] is LiteralExpression { Value: string previous })
+                raw[^1] = new LiteralExpression(previous + value, span);
+            else
+                raw.Add(part);
+        }
+        for (int i = 0; i < raw.Count; i++)
+            if (raw[i] is LiteralExpression { Value: string literalText })
+                raw[i] = new LiteralExpression(StringLiteralEscapes.Unescape(literalText), span);
+        if (raw.Count == 0)
+            raw.Add(new LiteralExpression(string.Empty, span));
+        return raw;
+    }
+    private static IEnumerable<ExpressionNode> ScanInterpolation(string text, SyntaxToken token)
+    {
         var parts = new List<ExpressionNode>();
         int cursor = 0;
         while (cursor < text.Length)
@@ -706,7 +845,7 @@ public sealed class ClassicParser
             parts.Add(ParseVariable(new(TokenKind.Variable, name, name, token.Span)));
             cursor = close + 1;
         }
-        return parts.Count == 1 && parts[0] is LiteralExpression literal ? literal : new InterpolatedStringExpression(parts, token.Span);
+        return parts;
     }
     private static bool IsInterpolationName(string name)
     {
@@ -839,7 +978,7 @@ public sealed class ClassicParser
         int offset = 1;
         while (Peek(offset).Kind == TokenKind.NewLine)
             offset++;
-        return Peek(offset).Kind == TokenKind.Word && (_language.TryGetVerb(Peek(offset).Text, out _) || IsWordAt("IF", offset) || IsWordAt("TRY", offset) || (IsWordAt("FOR", offset) && IsWordAt("EACH", offset + 1)));
+        return Peek(offset).Kind == TokenKind.Word && (_language.TryGetVerb(Peek(offset).Text, out _) || IsWordAt("IF", offset) || IsWordAt("TRY", offset) || (IsWordAt("FOR", offset) && IsWordAt("EACH", offset + 1)) || IsWordAt("CALCULATE", offset) || IsWordAt("COLLECT", offset) || IsWordAt("YIELD", offset) || (IsWordAt("SET", offset) && Peek(offset + 1).Kind == TokenKind.Variable));
     }
     private SyntaxToken Current => Peek(0); private SyntaxToken Previous => Peek(-1);
     private SyntaxToken Peek(int offset)

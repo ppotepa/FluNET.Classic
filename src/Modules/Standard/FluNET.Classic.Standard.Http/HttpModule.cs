@@ -257,7 +257,8 @@ public sealed class DownloadFile : IVerb<byte[]>, IDownload, IFrom<HttpEndpoint>
     {
         byte[] data = await _client.GetByteArrayAsync(_from.Uri, cancellationToken).ConfigureAwait(false);
         if (_to is not null)
-            await File.WriteAllBytesAsync(_to.FullName, data, cancellationToken).ConfigureAwait(false);
+            using (await FileWriteLock.AcquireAsync(_to.FullName, cancellationToken).ConfigureAwait(false))
+                await File.WriteAllBytesAsync(_to.FullName, data, cancellationToken).ConfigureAwait(false);
         return data;
     }
 }

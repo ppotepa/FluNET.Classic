@@ -21,3 +21,17 @@ TRY, DO
 FINALLY
     SAY "cleanup".
 END TRY.
+
+COLLECT 3, 1, 2 INTO [numbers].
+CALCULATE 0 INTO [total].
+FOR EACH [n] IN [numbers], PARALLEL 2, COLLECT INTO [squares], DO
+    YIELD [n] * [n].
+END FOR.
+FOR EACH [n] IN [numbers], DO
+    SET [total] TO [total] + [n].
+END FOR.
+SUM [squares] INTO [sumOfSquares].
+SORT [numbers] BY IT INTO [sorted].
+MAX [numbers] INTO [largest].
+CALCULATE [total] / 4 INTO [ratio].
+SAY "\[sum\] [total] of [largest] [status.CODE]".
